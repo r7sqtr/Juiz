@@ -1,0 +1,5 @@
+/target/
+/dist/
+/docker/secrets/
+/.claude/
+.DS_Store

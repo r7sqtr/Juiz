@@ -1,0 +1,38 @@
+[package]
+name = "juiz"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "juiz"
+path = "src/main.rs"
+
+[dependencies]
+juiz-core.workspace = true
+juiz-db.workspace = true
+juiz-session.workspace = true
+juiz-sql.workspace = true
+juiz-store.workspace = true
+juiz-tunnel.workspace = true
+gpui-kit.workspace = true
+gpui_platform.workspace = true
+lsp-types.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+sys-locale = "0.3"
+notify-rust = "4.19.0"
+chrono = { version = "0.4.45", default-features = false, features = ["std", "clock"] }
+image = { version = "0.25.10", default-features = false, features = ["png"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSDockTile", "NSImage", "NSResponder"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSBundle", "NSData", "NSString"] }
+
+[features]
+runtime-shaders = ["gpui_platform/runtime_shaders"]
+snapshot = ["gpui-kit/test-support", "dep:image"]

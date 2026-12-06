@@ -1,0 +1,22 @@
+Port 22
+HostKey /etc/ssh/ssh_host_ed25519_key
+HostKey /etc/ssh/ssh_host_rsa_key
+
+PermitRootLogin no
+AllowUsers tunnel tunnelpw
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+AuthorizedKeysFile /run/secrets/ssh_test_key_pub
+StrictModes no
+
+PerSourcePenalties no
+
+AllowTcpForwarding yes
+PermitTTY no
+X11Forwarding no
+AllowAgentForwarding no
+
+Match User tunnelpw
+    PasswordAuthentication yes
+    PubkeyAuthentication no

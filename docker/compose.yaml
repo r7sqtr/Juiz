@@ -1,0 +1,77 @@
+name: juiz-test
+
+secrets:
+  test_db_password:
+    file: ./secrets/test-db-password
+  ssh_test_key_pub:
+    file: ./secrets/ssh-test-key.pub
+
+services:
+  mysql:
+    image: mysql:8.4
+    ports:
+      - "127.0.0.1:33084:3306"
+    environment:
+      MYSQL_ROOT_PASSWORD_FILE: /run/secrets/test_db_password
+      MYSQL_DATABASE: juiz_test
+      MYSQL_USER: juiz
+      MYSQL_PASSWORD_FILE: /run/secrets/test_db_password
+    secrets:
+      - test_db_password
+    volumes:
+      - ./mysql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "--silent"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  mariadb:
+    image: mariadb:11.4
+    ports:
+      - "127.0.0.1:33114:3306"
+    environment:
+      MARIADB_ROOT_PASSWORD_FILE: /run/secrets/test_db_password
+      MARIADB_DATABASE: juiz_test
+      MARIADB_USER: juiz
+      MARIADB_PASSWORD_FILE: /run/secrets/test_db_password
+    secrets:
+      - test_db_password
+    volumes:
+      - ./mysql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  postgres:
+    image: postgres:18
+    ports:
+      - "127.0.0.1:54318:5432"
+    environment:
+      POSTGRES_USER: juiz
+      POSTGRES_DB: juiz_test
+      POSTGRES_PASSWORD_FILE: /run/secrets/test_db_password
+    secrets:
+      - test_db_password
+    volumes:
+      - ./postgres:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "juiz", "-d", "juiz_test"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  sshd:
+    build: ./sshd
+    ports:
+      - "127.0.0.1:2222:22"
+    secrets:
+      - ssh_test_key_pub
+      - test_db_password
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "22"]
+      interval: 2s
+      timeout: 5s
+      retries: 30

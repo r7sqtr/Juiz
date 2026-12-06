@@ -1,0 +1,29 @@
+[package]
+name = "juiz-store"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+juiz-core.workspace = true
+juiz-tunnel.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
+dirs = "6.0.0"
+keyring = "4.2.0"
+percent-encoding = "2.3.2"
+tempfile = "3.27.0"
+url = "2.5.9"
+
+[dev-dependencies]
+plist = "1"
+uuid = { workspace = true, features = ["v5"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+security-framework = "3.7.0"
+
+[[example]]
+name = "import_sequel_ace"
+test = true

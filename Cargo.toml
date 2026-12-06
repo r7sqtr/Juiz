@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/juiz-core",
+    "crates/juiz-db",
+    "crates/juiz-session",
+    "crates/juiz-sql",
+    "crates/juiz-store",
+    "crates/juiz-tunnel",
+    "apps/juiz",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+encoding_rs = "0.8"
+juiz-core = { path = "crates/juiz-core" }
+juiz-db = { path = "crates/juiz-db" }
+juiz-session = { path = "crates/juiz-session" }
+juiz-sql = { path = "crates/juiz-sql" }
+juiz-tunnel = { path = "crates/juiz-tunnel" }
+juiz-store = { path = "crates/juiz-store" }
+gpui-kit = { version = "=0.11.0", features = ["tree-sitter-sql"] }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14" }
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "process", "io-util", "net", "macros", "fs"] }
+mysql_async = { version = "0.37", default-features = false, features = ["derive"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+lsp-types = { version = "0.97", features = ["proposed"] }
+
+[profile.release]
+debug = "line-tables-only"
