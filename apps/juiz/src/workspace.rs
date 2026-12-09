@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use juiz_core::change_set::{ChangeSet, EditedValue};
-use juiz_core::schema_change::{self, SchemaChange};
+use juiz_core::schema_change::{self, SchemaChange, TableChange};
 use juiz_core::{
     ColumnDefinition, ColumnFilter, ColumnSort, DatabaseError, DatabaseKind, ErrorKind, FilterOperator, ForeignKeyDefinition, IndexDefinition, QueryResult, RowFilter, SchemaObject,
     SchemaObjectKind, SqlDialect, TablePageRequest, TriggerDefinition,
@@ -1337,6 +1337,57 @@ impl Workspace {
             });
             applied
         })
+    }
+
+    /// Renames or drops `object`, a table in the sidebar, resolving to whether the statement ran, so a preview can
+    /// close on success.
+    pub fn run_table_change(&mut self, object: SchemaObject, change: TableChange, cx: &mut Context<Self>) -> Task<bool> {
+        if self.safe_mode() == SafeMode::ReadOnly {
+            self.set_error(Some(tr("This connection is read-only (safe mode).").to_string()), cx);
+            return Task::ready(false);
+        }
+        if self.opened_object.as_ref() == Some(&object) && self.editor.has_changes() {
+            self.set_error(Some(tr("Commit or discard the uncommitted row changes before changing the structure.").to_string()), cx);
+            return Task::ready(false);
+        }
+        self.is_applying_schema_change = true;
+        let connection = self.connection().clone();
+        let statements = change.statements(&object.table_reference(), &self.dialect());
+        let applying = self.perform(cx, async move { connection.apply(&statements).await }, move |this, (), cx| this.table_changed(&object, &change, cx));
+        cx.spawn(async move |this, cx| {
+            let applied = applying.await;
+            let _ = this.update(cx, |this, cx| {
+                this.is_applying_schema_change = false;
+                cx.notify();
+            });
+            applied
+        })
+    }
+
+    /// After a table was renamed or dropped: the open table closes, a renamed one opens again under its new name, and
+    /// the sidebar's objects are read again.
+    fn table_changed(&mut self, object: &SchemaObject, change: &TableChange, cx: &mut Context<Self>) {
+        let renamed = match change {
+            TableChange::Rename(name) => Some(SchemaObject { name: name.clone(), ..object.clone() }),
+            TableChange::Drop => None,
+        };
+        let was_open = self.opened_object.as_ref() == Some(object);
+        if was_open {
+            self.clear_opened_object(cx);
+        }
+        if self.selected_object_id.as_deref() == Some(object.id().as_str()) {
+            self.selected_object_id = None;
+        }
+        let reopening = renamed.filter(|_| was_open).map(|renamed| renamed.id());
+        let loading = self.load_object_list(cx);
+        cx.spawn(async move |this, cx| {
+            if loading.await
+                && let Some(id) = reopening
+            {
+                let _ = this.update(cx, |this, cx| this.open_object(id, cx));
+            }
+        })
+        .detach();
     }
 
     /// Checks the connection every 30 seconds while it is idle, which also keeps idle tunnels open.

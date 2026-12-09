@@ -1,8 +1,11 @@
+mod table_actions;
+
 use std::collections::HashSet;
 
 use juiz_core::{DatabaseKind, SchemaObject, SchemaObjectKind};
+use juiz_store::SafeMode;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -56,6 +59,20 @@ fn list_items<T>(sections: Vec<Section<T>>) -> (Vec<T>, Option<usize>) {
         items.extend(section.rows);
     }
     (items, selected)
+}
+
+/// The menu of a table in the list: rename it or drop it. Both are off on read-only connections.
+fn table_menu(menu: PopupMenu, workspace: &Entity<Workspace>, object: &SchemaObject, is_read_only: bool) -> PopupMenu {
+    let renaming = (workspace.clone(), object.clone());
+    let dropping = (workspace.clone(), object.clone());
+    menu.item(PopupMenuItem::new(tr("Rename")).disabled(is_read_only).on_click(move |_, window, cx| {
+        let (workspace, object) = renaming.clone();
+        table_actions::open_rename(workspace, object, window, cx);
+    }))
+    .item(PopupMenuItem::new(tr("Delete")).disabled(is_read_only).on_click(move |_, window, cx| {
+        let (workspace, object) = dropping.clone();
+        table_actions::open_drop(workspace, object, window, cx);
+    }))
 }
 
 fn section_title(kind: SchemaObjectKind) -> SharedString {
@@ -216,6 +233,7 @@ impl SidebarView {
         let objects: Vec<SchemaObject> = workspace.visible_objects(kind).into_iter().cloned().collect();
         let expanded = self.is_expanded(kind, is_filtering, objects.len());
         let selected = workspace.selected_object_id.clone();
+        let is_read_only = workspace.safe_mode() == SafeMode::ReadOnly;
         let collapsible = kind != SchemaObjectKind::Table;
         let header = div().id(SharedString::from(format!("section-{}", kind.raw_value()))).flex().items_center().gap(px(4.)).h(px(24.)).px(px(6.)).text_color(colors.secondary);
         let title = div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(section_title(kind));
@@ -245,7 +263,7 @@ impl SidebarView {
                     let opening = id.clone();
                     let name: SharedString = object.name.clone().into();
                     let tip = name.clone();
-                    div()
+                    let row = div()
                         .id(SharedString::from(id.clone()))
                         .flex()
                         .items_center()
@@ -272,8 +290,13 @@ impl SidebarView {
                                 .font_weight(if is_selected { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                                 .text_color(if is_selected { colors.selection_text } else { colors.label })
                                 .child(name),
-                        )
-                        .into_any_element()
+                        );
+                    if kind == SchemaObjectKind::Table {
+                        let workspace = self.workspace.clone();
+                        row.context_menu(move |menu, _, _| table_menu(menu, &workspace, &object, is_read_only)).into_any_element()
+                    } else {
+                        row.into_any_element()
+                    }
                 })
                 .collect()
         } else {

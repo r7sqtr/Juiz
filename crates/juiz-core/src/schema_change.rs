@@ -77,6 +77,30 @@ impl SchemaChange {
     }
 }
 
+/// A change to a whole table, made from the sidebar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TableChange {
+    /// Renames the table within its schema.
+    Rename(String),
+    Drop,
+}
+
+impl TableChange {
+    /// The RENAME TABLE, ALTER TABLE or DROP TABLE statement that makes this change to `table`.
+    pub fn statements(&self, table: &TableReference, dialect: &SqlDialect) -> Vec<String> {
+        let target = dialect.qualified_name(table);
+        match self {
+            TableChange::Rename(name) => match dialect.kind {
+                DatabaseKind::MySql => {
+                    vec![format!("RENAME TABLE {target} TO {}", dialect.qualified_name(&TableReference::new(table.schema.clone(), name.clone())))]
+                }
+                DatabaseKind::PostgreSql => vec![format!("ALTER TABLE {target} RENAME TO {}", dialect.quote_identifier(name))],
+            },
+            TableChange::Drop => vec![format!("DROP TABLE {target}")],
+        }
+    }
+}
+
 /// The column's current default written as SQL, for the form. MySQL reports string defaults unquoted and
 /// expression defaults bare; MariaDB and PostgreSQL report SQL already.
 pub fn default_expression(column: &ColumnDefinition, dialect: &SqlDialect, is_maria_db: bool) -> Option<String> {
@@ -263,6 +287,15 @@ mod tests {
         );
         assert_eq!(SchemaChange::DropIndex("people_name".into()).statements(&table(), &mysql()), ["DROP INDEX `people_name` ON `app`.`people`"]);
         assert_eq!(SchemaChange::DropIndex("people_name".into()).statements(&table(), &postgres()), [r#"DROP INDEX "app"."people_name""#]);
+    }
+
+    #[test]
+    fn renames_and_drops_tables_within_their_schema() {
+        assert_eq!(TableChange::Rename("members".into()).statements(&table(), &mysql()), ["RENAME TABLE `app`.`people` TO `app`.`members`"]);
+        assert_eq!(TableChange::Rename("members".into()).statements(&table(), &postgres()), [r#"ALTER TABLE "app"."people" RENAME TO "members""#]);
+        assert_eq!(TableChange::Rename("we`ird".into()).statements(&table(), &mysql()), ["RENAME TABLE `app`.`people` TO `app`.`we``ird`"]);
+        assert_eq!(TableChange::Drop.statements(&table(), &mysql()), ["DROP TABLE `app`.`people`"]);
+        assert_eq!(TableChange::Drop.statements(&table(), &postgres()), [r#"DROP TABLE "app"."people""#]);
     }
 
     #[test]
