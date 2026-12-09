@@ -562,6 +562,13 @@ impl DataGrid {
         -self.vertical.0.borrow().base_handle.offset().y.as_f32()
     }
 
+    /// The vertical offset the rows are painted at: a scroll event can move the offset past the rows, and the list
+    /// brings it back within them only when it is laid out, after the grid has rendered.
+    fn painted_vertical_offset(&self) -> f32 {
+        let overflow = self.row_count() as f32 * self.frame.row_height - self.body_bounds.get().size.height.as_f32();
+        self.vertical_offset().clamp(0., overflow.max(0.))
+    }
+
     fn visible_row_count(&self) -> usize {
         let height = self.body_bounds.get().size.height.as_f32();
         if self.frame.row_height <= 0. { 1 } else { ((height / self.frame.row_height).floor() as usize).saturating_sub(1).max(1) }
@@ -1348,7 +1355,7 @@ impl DataGrid {
     /// rows reach the bottom, or before the body has been laid out.
     fn rows_filler(&self, ground: Hsla) -> Option<Div> {
         let height = self.body_bounds.get().size.height.as_f32();
-        let top = (self.row_count() as f32 * self.frame.row_height - self.vertical_offset()).max(0.);
+        let top = (self.row_count() as f32 * self.frame.row_height - self.painted_vertical_offset()).max(0.);
         (top < height).then(|| div().absolute().left_0().right_0().top(px(top)).h(px(height - top)).bg(ground))
     }
 
@@ -1356,7 +1363,7 @@ impl DataGrid {
         let editing = self.editing.as_ref()?;
         let position = self.columns.position_of_data(editing.cell.column)?;
         let span = self.frame.spans.iter().find(|span| span.position == position)?;
-        let top = editing.cell.row as f32 * self.frame.row_height - self.vertical_offset();
+        let top = editing.cell.row as f32 * self.frame.row_height - self.painted_vertical_offset();
         let left = span.left - self.horizontal.offset();
         Some(
             div()

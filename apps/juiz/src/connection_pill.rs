@@ -75,7 +75,7 @@ pub fn connection_pill(workspace: &Entity<Workspace>, running_since: Option<Inst
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .tooltip(move |window, cx| tooltip::Tooltip::new(help.clone()).build(window, cx))
         .when_some(environment_label(&profile, cx), |row, label| row.child(label))
-        .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().child(profile.name.clone()))
+        .child(div().min_w_0().overflow_hidden().text_ellipsis().font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().child(profile.name.clone()))
         .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(colors.secondary).child(database))
         .child(div().flex_1().min_w(px(8.)))
         .when_some(running, |row, running| {
@@ -184,7 +184,7 @@ fn connection_panel(workspace: &Entity<Workspace>, cx: &App) -> AnyElement {
                     .items_center()
                     .gap_2()
                     .mt(px(10.))
-                    .child(div().flex_1().text_color(colors.warning_text).child(text))
+                    .child(div().flex_1().min_w_0().text_color(colors.warning_text).child(text))
                     .child(Button::new("reconnect").outline().small().label(tr("Reconnect")).on_click(move |_, _, cx| reconnecting.update(cx, |workspace, cx| workspace.reconnect_now(cx)))),
             )
         })

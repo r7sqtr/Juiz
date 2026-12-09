@@ -660,6 +660,7 @@ impl DumpRestoreSheet {
                     .flex()
                     .items_center()
                     .gap(px(12.))
+                    .w_full()
                     .h(TABLE_ROW_HEIGHT)
                     .pl(px(26.))
                     .pr(px(10.))
@@ -730,7 +731,7 @@ impl DumpRestoreSheet {
                             .text_color(colors.production_text)
                             .text_size(SMALL_TEXT)
                             .child(Icon::new(IconName::TriangleAlert).size(px(13.)).mt(px(1.)))
-                            .child(div().flex_1().child(warning)),
+                            .child(div().flex_1().min_w_0().child(warning)),
                     )
                     .when(profile.is_production, |column| {
                         column
@@ -838,14 +839,6 @@ impl Render for DumpRestoreSheet {
                     button_row()
                         .px(px(20.))
                         .py(px(12.))
-                        .when(self.restoring, |footer| {
-                            footer.child(
-                                push_button("dump-first")
-                                    .label(tr("Dump First"))
-                                    .tooltip(tr("Take a dump of the current data before restoring"))
-                                    .on_click(cx.listener(|this, _, _, cx| this.show_dump_side(cx))),
-                            )
-                        })
                         .child(div().flex_1())
                         .child(push_button("dump-restore-cancel").label(tr("Cancel")).on_click(|_, window, cx| window.close_dialog(cx)))
                         .map(|footer| {
