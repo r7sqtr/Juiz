@@ -54,6 +54,7 @@ const RESULT_TAB_HEIGHT: f32 = 22.;
 const PENDING_BAR_HEIGHT: f32 = 36.;
 const FOOTER_HEIGHT: f32 = 24.;
 const ERROR_MESSAGE_WIDTH: f32 = 560.;
+const EMPTY_STATE_DETAIL_LINES: usize = 3;
 const RENAME_FIELD_WIDTH: f32 = 280.;
 const GRIP_HEIGHT: f32 = 8.;
 const TICK: Duration = Duration::from_millis(100);
@@ -1555,10 +1556,22 @@ fn empty_state(symbol: IconName, message: SharedString, detail: Option<String>, 
         .justify_center()
         .gap(px(8.))
         .p(px(24.))
+        .overflow_hidden()
         .bg(ground_palette(cx).content)
         .child(Icon::new(symbol).with_size(px(28.)).text_color(colors.tertiary))
         .child(div().text_size(px(13.)).text_color(colors.secondary).child(message))
-        .when_some(detail, |state, detail| state.child(div().text_center().text_size(px(12.)).text_color(colors.secondary).child(detail)))
+        .when_some(detail, |state, detail| {
+            state.child(
+                div()
+                    .max_w(px(ERROR_MESSAGE_WIDTH))
+                    .text_center()
+                    .text_size(px(12.))
+                    .text_color(colors.secondary)
+                    .line_clamp(EMPTY_STATE_DETAIL_LINES)
+                    .text_ellipsis()
+                    .child(detail),
+            )
+        })
         .into_any_element()
 }
 
