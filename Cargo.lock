@@ -4064,7 +4064,7 @@ dependencies = [
 
 [[package]]
 name = "juiz"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4091,7 +4091,7 @@ dependencies = [
 
 [[package]]
 name = "juiz-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "encoding_rs",
  "serde",
@@ -4100,7 +4100,7 @@ dependencies = [
 
 [[package]]
 name = "juiz-db"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "fallible-iterator",
@@ -4115,7 +4115,7 @@ dependencies = [
 
 [[package]]
 name = "juiz-session"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "juiz-core",
  "juiz-db",
@@ -4128,14 +4128,14 @@ dependencies = [
 
 [[package]]
 name = "juiz-sql"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "juiz-core",
 ]
 
 [[package]]
 name = "juiz-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "dirs 6.0.0",
@@ -4154,7 +4154,7 @@ dependencies = [
 
 [[package]]
 name = "juiz-tunnel"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dirs 6.0.0",
  "juiz-core",
