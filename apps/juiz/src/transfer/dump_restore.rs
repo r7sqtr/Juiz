@@ -839,14 +839,6 @@ impl Render for DumpRestoreSheet {
                     button_row()
                         .px(px(20.))
                         .py(px(12.))
-                        .when(self.restoring, |footer| {
-                            footer.child(
-                                push_button("dump-first")
-                                    .label(tr("Dump First"))
-                                    .tooltip(tr("Take a dump of the current data before restoring"))
-                                    .on_click(cx.listener(|this, _, _, cx| this.show_dump_side(cx))),
-                            )
-                        })
                         .child(div().flex_1())
                         .child(push_button("dump-restore-cancel").label(tr("Cancel")).on_click(|_, window, cx| window.close_dialog(cx)))
                         .map(|footer| {
