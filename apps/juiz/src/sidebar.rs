@@ -1,8 +1,11 @@
-use std::collections::HashSet;
+mod table_actions;
+
+use std::collections::{BTreeSet, HashSet};
 
 use juiz_core::{DatabaseKind, SchemaObject, SchemaObjectKind};
+use juiz_store::SafeMode;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -58,6 +61,37 @@ fn list_items<T>(sections: Vec<Section<T>>) -> (Vec<T>, Option<usize>) {
     (items, selected)
 }
 
+/// The objects in list order, with pinned tables moved to the top. Only tables are pinned.
+fn pinned_first<'a>(kind: SchemaObjectKind, objects: Vec<&'a SchemaObject>, pinned: &BTreeSet<String>) -> Vec<&'a SchemaObject> {
+    if kind != SchemaObjectKind::Table {
+        return objects;
+    }
+    let (mut first, rest): (Vec<&SchemaObject>, Vec<&SchemaObject>) = objects.into_iter().partition(|object| pinned.contains(&object.name));
+    first.extend(rest);
+    first
+}
+
+/// The menu of a table in the list: pin or unpin it, rename it, or drop it. Renaming and dropping are off on
+/// read-only connections.
+fn table_menu(menu: PopupMenu, workspace: &Entity<Workspace>, object: &SchemaObject, is_pinned: bool, is_read_only: bool) -> PopupMenu {
+    let pinning = workspace.clone();
+    let pinned_name = object.name.clone();
+    let renaming = (workspace.clone(), object.clone());
+    let dropping = (workspace.clone(), object.clone());
+    menu.item(PopupMenuItem::new(if is_pinned { tr("Unpin") } else { tr("Pin") }).on_click(move |_, _, cx| {
+        pinning.update(cx, |workspace, cx| workspace.set_pinned(&pinned_name, !is_pinned, cx));
+    }))
+    .separator()
+    .item(PopupMenuItem::new(tr("Rename")).disabled(is_read_only).on_click(move |_, window, cx| {
+        let (workspace, object) = renaming.clone();
+        table_actions::open_rename(workspace, object, window, cx);
+    }))
+    .item(PopupMenuItem::new(tr("Delete")).disabled(is_read_only).on_click(move |_, window, cx| {
+        let (workspace, object) = dropping.clone();
+        table_actions::open_drop(workspace, object, window, cx);
+    }))
+}
+
 fn section_title(kind: SchemaObjectKind) -> SharedString {
     match kind {
         SchemaObjectKind::Table => tr("Tables"),
@@ -102,10 +136,11 @@ impl SidebarView {
     fn visible_order(&self, cx: &App) -> Vec<String> {
         let workspace = self.workspace.read(cx);
         let is_filtering = !workspace.object_search.trim().is_empty();
+        let pinned = workspace.pinned_tables(cx);
         SchemaObjectKind::ALL
             .iter()
             .flat_map(|kind| {
-                let objects = workspace.visible_objects(*kind);
+                let objects = pinned_first(*kind, workspace.visible_objects(*kind), &pinned);
                 if self.is_expanded(*kind, is_filtering, objects.len()) { objects.into_iter().map(SchemaObject::id).collect() } else { Vec::new() }
             })
             .collect()
@@ -213,9 +248,11 @@ impl SidebarView {
         if kind != SchemaObjectKind::Table && all == 0 {
             return None;
         }
-        let objects: Vec<SchemaObject> = workspace.visible_objects(kind).into_iter().cloned().collect();
+        let pinned = workspace.pinned_tables(cx);
+        let objects: Vec<SchemaObject> = pinned_first(kind, workspace.visible_objects(kind), &pinned).into_iter().cloned().collect();
         let expanded = self.is_expanded(kind, is_filtering, objects.len());
         let selected = workspace.selected_object_id.clone();
+        let is_read_only = workspace.safe_mode() == SafeMode::ReadOnly;
         let collapsible = kind != SchemaObjectKind::Table;
         let header = div().id(SharedString::from(format!("section-{}", kind.raw_value()))).flex().items_center().gap(px(4.)).h(px(24.)).px(px(6.)).text_color(colors.secondary);
         let title = div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(section_title(kind));
@@ -245,7 +282,8 @@ impl SidebarView {
                     let opening = id.clone();
                     let name: SharedString = object.name.clone().into();
                     let tip = name.clone();
-                    div()
+                    let is_pinned = kind == SchemaObjectKind::Table && pinned.contains(&object.name);
+                    let row = div()
                         .id(SharedString::from(id.clone()))
                         .flex()
                         .items_center()
@@ -273,7 +311,15 @@ impl SidebarView {
                                 .text_color(if is_selected { colors.selection_text } else { colors.label })
                                 .child(name),
                         )
-                        .into_any_element()
+                        .when(is_pinned, |row| {
+                            row.child(Icon::new(IconName::Frame).path(icon("pin")).size(px(11.)).flex_none().text_color(if is_selected { colors.selection_text } else { colors.tertiary }))
+                        });
+                    if kind == SchemaObjectKind::Table {
+                        let workspace = self.workspace.clone();
+                        row.context_menu(move |menu, _, _| table_menu(menu, &workspace, &object, is_pinned, is_read_only)).into_any_element()
+                    } else {
+                        row.into_any_element()
+                    }
                 })
                 .collect()
         } else {
@@ -323,7 +369,11 @@ impl Render for SidebarView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Section, list_items};
+    use std::collections::BTreeSet;
+
+    use juiz_core::{SchemaObject, SchemaObjectKind};
+
+    use super::{Section, list_items, pinned_first};
 
     #[test]
     fn list_items_put_each_header_before_its_rows_and_find_the_selected_row() {
@@ -336,6 +386,17 @@ mod tests {
         assert_eq!(items, vec!["Tables", "a", "b", "c", "Views", "Functions", "f", "g"]);
         assert_eq!(selected, Some(7));
         assert_eq!(items[7], "g");
+    }
+
+    #[test]
+    fn pinned_tables_come_first_in_list_order_and_other_kinds_stay_as_they_are() {
+        let objects: Vec<SchemaObject> = ["a", "b", "c", "d"].iter().map(|name| SchemaObject::new(*name, SchemaObjectKind::Table, "app")).collect();
+        let pinned = BTreeSet::from(["d".to_string(), "b".to_string(), "gone".to_string()]);
+        let names = |kind| pinned_first(kind, objects.iter().collect(), &pinned).into_iter().map(|object| object.name.as_str()).collect::<Vec<_>>();
+
+        assert_eq!(names(SchemaObjectKind::Table), ["b", "d", "a", "c"]);
+        assert_eq!(names(SchemaObjectKind::View), ["a", "b", "c", "d"]);
+        assert_eq!(pinned_first(SchemaObjectKind::Table, objects.iter().collect(), &BTreeSet::new()).len(), 4);
     }
 
     #[test]

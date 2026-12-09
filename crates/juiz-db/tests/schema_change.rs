@@ -3,7 +3,7 @@
 
 mod common;
 
-use juiz_core::schema_change::{ColumnDraft, SchemaChange};
+use juiz_core::schema_change::{ColumnDraft, SchemaChange, TableChange};
 use juiz_core::{ColumnDefinition, TableReference};
 use juiz_db::Connection;
 use common::Target;
@@ -69,5 +69,39 @@ async fn applies_column_and_index_changes() {
     }
     for target in common::targets() {
         run_on(&target).await;
+    }
+}
+
+async fn table_names(connection: &Connection, schema: &str) -> Vec<String> {
+    connection.objects(schema).await.unwrap().into_iter().map(|object| object.name).collect()
+}
+
+async fn rename_and_drop(target: &Target) {
+    let connection = target.connect().await;
+    let table = target.table("table_change_scratch");
+    let renamed = target.table("table_change_renamed");
+    for reference in [&table, &renamed] {
+        connection.execute(&format!("DROP TABLE IF EXISTS {}", connection.dialect().qualified_name(reference))).await.unwrap();
+    }
+    connection.execute(&format!("CREATE TABLE {} (id INT PRIMARY KEY, label VARCHAR(20))", connection.dialect().qualified_name(&table))).await.unwrap();
+
+    connection.apply(&TableChange::Rename(renamed.name.clone()).statements(&table, &connection.dialect())).await.unwrap_or_else(|error| panic!("{}: {error}", target.name));
+    let names = table_names(&connection, target.schema).await;
+    assert!(names.contains(&renamed.name) && !names.contains(&table.name), "{}: {names:?}", target.name);
+    assert_eq!(column_names(&connection, &renamed).await, ["id", "label"], "{}", target.name);
+
+    connection.apply(&TableChange::Drop.statements(&renamed, &connection.dialect())).await.unwrap_or_else(|error| panic!("{}: {error}", target.name));
+    let names = table_names(&connection, target.schema).await;
+    assert!(!names.contains(&renamed.name) && !names.contains(&table.name), "{}: {names:?}", target.name);
+    connection.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn renames_and_drops_tables() {
+    if !common::enabled() {
+        return;
+    }
+    for target in common::targets() {
+        rename_and_drop(&target).await;
     }
 }

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use juiz_core::change_set::{ChangeSet, EditedValue};
-use juiz_core::schema_change::{self, SchemaChange};
+use juiz_core::schema_change::{self, SchemaChange, TableChange};
 use juiz_core::{
     ColumnDefinition, ColumnFilter, ColumnSort, DatabaseError, DatabaseKind, ErrorKind, FilterOperator, ForeignKeyDefinition, IndexDefinition, QueryResult, RowFilter, SchemaObject,
     SchemaObjectKind, SqlDialect, TablePageRequest, TriggerDefinition,
@@ -13,7 +13,7 @@ use juiz_core::{
 use juiz_db::{CheckedStatement, Connection};
 use juiz_session::{DatabaseSession, SessionHealth, session_access_sql};
 use juiz_sql::SqlCompletionCatalog;
-use juiz_store::{ColumnLayout, ColumnLayoutStore, ConnectionProfile, SafeMode};
+use juiz_store::{ColumnLayout, ColumnLayoutStore, ConnectionProfile, PinnedTableStore, SafeMode};
 use gpui_kit::*;
 
 use crate::app_state::AppState;
@@ -455,14 +455,19 @@ impl Workspace {
         transaction_sql(&changes.statements(&self.dialect()).into_iter().map(|statement| statement.sql).collect::<Vec<_>>())
     }
 
+    /// The listed schema as column layouts and pinned tables are kept under: the database and schema on PostgreSQL,
+    /// the database on MySQL.
+    fn stored_namespace(&self) -> String {
+        match self.kind() {
+            DatabaseKind::PostgreSql => format!("{}/{}", self.current_database.as_deref().unwrap_or(""), self.current_schema.as_deref().unwrap_or("")),
+            DatabaseKind::MySql => self.current_database.clone().unwrap_or_default(),
+        }
+    }
+
     /// Where the open table's column order, widths and hidden columns are remembered.
     pub fn column_layout_key(&self) -> Option<String> {
         let object = self.opened_object.as_ref().filter(|object| object.holds_rows())?;
-        let namespace = match self.kind() {
-            DatabaseKind::PostgreSql => format!("{}/{}", self.current_database.as_deref().unwrap_or(""), self.current_schema.as_deref().unwrap_or("")),
-            DatabaseKind::MySql => self.current_database.clone().unwrap_or_default(),
-        };
-        Some(ColumnLayoutStore::key(self.profile().id, Some(&namespace), &object.name))
+        Some(ColumnLayoutStore::key(self.profile().id, Some(&self.stored_namespace()), &object.name))
     }
 
     pub fn column_layout(&self, cx: &App) -> Option<ColumnLayout> {
@@ -476,6 +481,30 @@ impl Workspace {
         };
         if let Err(error) = AppState::get(cx).layouts.set_layout(layout, &key) {
             self.set_error(Some(trf("Could not save the column layout: %@", &[&error]).to_string()), cx);
+        }
+    }
+
+    /// The tables pinned to the top of the sidebar in the listed schema.
+    pub fn pinned_tables(&self, cx: &App) -> BTreeSet<String> {
+        AppState::get(cx).pins.pinned(&PinnedTableStore::key(self.profile().id, &self.stored_namespace()))
+    }
+
+    /// Pins `table` to the top of the sidebar, or takes its pin away.
+    pub fn set_pinned(&mut self, table: &str, pinned: bool, cx: &mut Context<Self>) {
+        let mut tables = self.pinned_tables(cx);
+        if pinned {
+            tables.insert(table.to_string());
+        } else {
+            tables.remove(table);
+        }
+        self.save_pinned_tables(tables, cx);
+        cx.notify();
+    }
+
+    fn save_pinned_tables(&mut self, tables: BTreeSet<String>, cx: &mut Context<Self>) {
+        let key = PinnedTableStore::key(self.profile().id, &self.stored_namespace());
+        if let Err(error) = AppState::get(cx).pins.set_pinned(tables, &key) {
+            self.set_error(Some(trf("Could not save the pinned tables: %@", &[&error]).to_string()), cx);
         }
     }
 
@@ -1337,6 +1366,62 @@ impl Workspace {
             });
             applied
         })
+    }
+
+    /// Renames or drops `object`, a table in the sidebar, resolving to whether the statement ran, so a preview can
+    /// close on success.
+    pub fn run_table_change(&mut self, object: SchemaObject, change: TableChange, cx: &mut Context<Self>) -> Task<bool> {
+        if self.safe_mode() == SafeMode::ReadOnly {
+            self.set_error(Some(tr("This connection is read-only (safe mode).").to_string()), cx);
+            return Task::ready(false);
+        }
+        if self.opened_object.as_ref() == Some(&object) && self.editor.has_changes() {
+            self.set_error(Some(tr("Commit or discard the uncommitted row changes before changing the structure.").to_string()), cx);
+            return Task::ready(false);
+        }
+        self.is_applying_schema_change = true;
+        let connection = self.connection().clone();
+        let statements = change.statements(&object.table_reference(), &self.dialect());
+        let applying = self.perform(cx, async move { connection.apply(&statements).await }, move |this, (), cx| this.table_changed(&object, &change, cx));
+        cx.spawn(async move |this, cx| {
+            let applied = applying.await;
+            let _ = this.update(cx, |this, cx| {
+                this.is_applying_schema_change = false;
+                cx.notify();
+            });
+            applied
+        })
+    }
+
+    /// After a table was renamed or dropped: its pin follows the new name or goes away, the open table closes, a
+    /// renamed one opens again under its new name, and the sidebar's objects are read again.
+    fn table_changed(&mut self, object: &SchemaObject, change: &TableChange, cx: &mut Context<Self>) {
+        let renamed = match change {
+            TableChange::Rename(name) => Some(SchemaObject { name: name.clone(), ..object.clone() }),
+            TableChange::Drop => None,
+        };
+        let mut pinned = self.pinned_tables(cx);
+        if pinned.remove(&object.name) {
+            pinned.extend(renamed.as_ref().map(|renamed| renamed.name.clone()));
+            self.save_pinned_tables(pinned, cx);
+        }
+        let was_open = self.opened_object.as_ref() == Some(object);
+        if was_open {
+            self.clear_opened_object(cx);
+        }
+        if self.selected_object_id.as_deref() == Some(object.id().as_str()) {
+            self.selected_object_id = None;
+        }
+        let reopening = renamed.filter(|_| was_open).map(|renamed| renamed.id());
+        let loading = self.load_object_list(cx);
+        cx.spawn(async move |this, cx| {
+            if loading.await
+                && let Some(id) = reopening
+            {
+                let _ = this.update(cx, |this, cx| this.open_object(id, cx));
+            }
+        })
+        .detach();
     }
 
     /// Checks the connection every 30 seconds while it is idle, which also keeps idle tunnels open.
