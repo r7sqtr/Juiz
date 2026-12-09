@@ -12,6 +12,7 @@ mod former_name;
 mod history;
 mod import;
 mod passwords;
+mod pinned_tables;
 mod profile;
 mod query_tabs;
 
@@ -25,6 +26,7 @@ pub use former_name::*;
 pub use history::*;
 pub use import::*;
 pub use passwords::*;
+pub use pinned_tables::*;
 pub use profile::*;
 pub use query_tabs::*;
 

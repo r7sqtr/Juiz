@@ -614,6 +614,33 @@ mod column_layout_store_tests {
     }
 }
 
+mod pinned_table_store_tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    #[test]
+    fn saves_per_schema_and_forgets_schemas_without_pins() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("pins").join("pinned-tables.json");
+        let profile = Uuid::new_v4();
+        let key = PinnedTableStore::key(profile, "shop");
+        let tables = BTreeSet::from(["orders".to_string(), "users".to_string()]);
+
+        PinnedTableStore::new(&file).set_pinned(tables.clone(), &key).unwrap();
+
+        let reloaded = PinnedTableStore::new(&file);
+        assert_eq!(reloaded.pinned(&key), tables);
+        assert!(reloaded.pinned(&PinnedTableStore::key(profile, "other")).is_empty());
+        assert!(reloaded.pinned(&PinnedTableStore::key(Uuid::new_v4(), "shop")).is_empty());
+        assert_eq!(mode(&file), 0o600);
+
+        reloaded.set_pinned(BTreeSet::new(), &key).unwrap();
+        assert!(PinnedTableStore::new(&file).pinned(&key).is_empty());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}");
+    }
+}
+
 mod connection_url_tests {
     use super::*;
 

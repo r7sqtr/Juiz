@@ -4,8 +4,8 @@ use std::sync::Arc;
 use juiz_session::SessionFactory;
 use juiz_tunnel::SshTunnelOptions;
 use juiz_store::{
-    CERVUS_KEYCHAIN_SERVICE, ColumnLayoutStore, ConnectionStore, KEYCHAIN_SERVICE, KeychainPasswordStore, PasswordStore, QueryHistoryStore, QueryTabStore,
-    application_support_directory, cervus_application_support_directory, move_from_cervus,
+    CERVUS_KEYCHAIN_SERVICE, ColumnLayoutStore, ConnectionStore, KEYCHAIN_SERVICE, KeychainPasswordStore, PasswordStore, PinnedTableStore, QueryHistoryStore,
+    QueryTabStore, application_support_directory, cervus_application_support_directory, move_from_cervus,
 };
 use gpui_kit::*;
 
@@ -16,6 +16,7 @@ pub struct AppState {
     pub passwords: Arc<dyn PasswordStore>,
     pub factory: SessionFactory,
     pub layouts: Arc<ColumnLayoutStore>,
+    pub pins: Arc<PinnedTableStore>,
     pub history: Arc<QueryHistoryStore>,
     pub tabs: Arc<QueryTabStore>,
 }
@@ -44,6 +45,7 @@ impl AppState {
             passwords,
             factory: SessionFactory::new(SshTunnelOptions::standard(&data_directory.join("known_hosts"))),
             layouts: Arc::new(ColumnLayoutStore::new(data_directory.join("column-layouts.json"))),
+            pins: Arc::new(PinnedTableStore::new(data_directory.join("pinned-tables.json"))),
             history: Arc::new(QueryHistoryStore::new(data_directory.join("history"))),
             tabs: Arc::new(QueryTabStore::new(data_directory.join("editors"))),
             data_directory,
