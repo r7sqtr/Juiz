@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use juiz_core::change_set::EditedValue;
 use juiz_core::{CellValue, QueryResult, ResultColumn};
-use gpui_kit::{Entity, Focusable, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, TestAppContext, VisualTestContext, point, px};
+use gpui_kit::{Entity, Focusable, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px};
 
 use super::{ContextTarget, DataGrid, GridData, GridDrag, GridEvent, GridPoint, HEADER_HEIGHT, MenuState, key_bindings};
 use crate::settings::Settings;
@@ -300,4 +300,23 @@ fn an_opaque_grid_paints_no_see_through_ground() {
     let mut cx = TestAppContext::single();
     let faults = ground_faults(editable_sample(), 1., 0.8, &mut cx);
     assert_eq!(faults.grounds, 0, "{}", faults.summary());
+}
+
+#[test]
+fn a_see_through_grid_scrolled_past_its_rows_leaves_no_point_bare() {
+    let mut cx = TestAppContext::single();
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        cx.bind_keys(key_bindings());
+        cx.set_global(Settings { window_opacity: 0.8, ..Settings::default() });
+    });
+    let (grid, cx) = cx.add_window_view(|window, cx| DataGrid::new(window, cx));
+    grid.update(cx, |grid, cx| grid.set_data(sample(), true, cx));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let inside = grid.read_with(cx, |grid, _| grid.body_bounds.get().center());
+    cx.simulate_mouse_move(inside, None, Modifiers::none());
+    cx.simulate_event(ScrollEvent { position: inside, delta: ScrollDelta::Lines(point(0., 6.)), ..Default::default() });
+    let faults = cx.update(|window, _| crate::theme::ground_checks::faults(window, 0.8));
+    assert!(faults.is_empty(), "{}", faults.summary());
 }
