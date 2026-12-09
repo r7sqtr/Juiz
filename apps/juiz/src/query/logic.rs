@@ -178,6 +178,16 @@ pub fn next_tab_title(titles: &[String]) -> String {
     }
 }
 
+/// The title a restored tab shows. The tab store saves its default tab as the untranslated "Query 1", so a saved
+/// "Query N" shows as "Query N" in the current language; any other title stays as it was saved.
+pub fn restored_tab_title(saved: &str) -> String {
+    saved
+        .strip_prefix("Query ")
+        .and_then(|digits| digits.parse::<usize>().ok().filter(|number| number.to_string() == digits))
+        .map(|number| trf("Query %lld", &[&number]).to_string())
+        .unwrap_or_else(|| saved.to_string())
+}
+
 /// A tab title typed in Rename, without surrounding blanks; `None` when nothing is left.
 pub fn renamed_title(typed: &str) -> Option<String> {
     let trimmed = typed.trim();
@@ -446,7 +456,7 @@ mod tests {
     use super::{
         adjacent_index, apply_committed, clamp_page, clamp_to_text, close_needs_confirmation, current_statements, date_text, duration_text,
         error_selection, file_title, filter_history, footer_text, history_entries, history_insertion, index_after_close, next_tab_title, page_count,
-        page_range, page_range_text, parse_utc_offset, preferred_result, renamed_title, result_title, run_notification, side_by_side_tabs,
+        page_range, page_range_text, parse_utc_offset, preferred_result, renamed_title, restored_tab_title, result_title, run_notification, side_by_side_tabs,
         sorted_order, split_footer, statistics_text, stepped_selection, summary_text, toggle_tab_selection, writing_statements,
     };
 
@@ -564,6 +574,10 @@ mod tests {
         assert_eq!(next_tab_title(&["Query 1".into()]), "Query 2");
         assert_eq!(next_tab_title(&["Query 2".into(), "orders".into()]), "Query 3");
         assert_eq!(next_tab_title(&["Query 2".into(), "Query 3".into()]), "Query 4");
+        assert_eq!(restored_tab_title("Query 3"), "Query 3");
+        assert_eq!(restored_tab_title("orders"), "orders");
+        assert_eq!(restored_tab_title("Query 03"), "Query 03");
+        assert_eq!(restored_tab_title("Query three"), "Query three");
         assert_eq!(renamed_title("  Monthly  "), Some("Monthly".into()));
         assert_eq!(renamed_title("   "), None);
         assert_eq!(file_title(Path::new("/tmp/sales report.sql")), "sales report");

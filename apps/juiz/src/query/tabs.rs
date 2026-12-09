@@ -48,7 +48,7 @@ impl QueryTabs {
         for saved in &document.tabs {
             let text = store.text(saved.id, profile_id);
             let file = saved.file_path.as_ref().map(PathBuf::from);
-            tabs.push(make_tab(&workspace, saved.id, saved.title.clone(), &text, file, window, cx));
+            tabs.push(make_tab(&workspace, saved.id, logic::restored_tab_title(&saved.title), &text, file, window, cx));
         }
         if tabs.is_empty() {
             tabs.push(make_tab(&workspace, Uuid::new_v4(), logic::next_tab_title(&[]), "", None, window, cx));
