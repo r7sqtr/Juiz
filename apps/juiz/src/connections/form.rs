@@ -140,7 +140,7 @@ fn validation_message(message: &str) -> SharedString {
 }
 
 fn home_directory() -> Option<std::path::PathBuf> {
-    std::env::var_os("HOME").map(std::path::PathBuf::from)
+    dirs::home_dir()
 }
 
 fn read_ssh_aliases() -> Vec<String> {

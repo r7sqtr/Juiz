@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::process::Command;
 
 use crate::forwarding::{AskpassHandoff, ForwardingProcess};
-use crate::{SshEndpoint, SshTunnelError, SshTunnelOptions, SsmEndpoint, aws_command_line, local_port, ssh_command, ssm_command};
+use crate::{SshEndpoint, SshTunnelError, SshTunnelOptions, SsmEndpoint, aws_command_line, local_port, ssh_command, ssm_command, system_command};
 
 const SSM_START_TIMEOUT: Duration = Duration::from_secs(45);
 
@@ -98,6 +98,7 @@ impl SshTunnel {
     }
 
     async fn launch(&self) -> Result<u16, SshTunnelError> {
+        system_command::check_supported(&self.endpoint)?;
         let password = self.password.as_deref().unwrap_or_default();
         if self.endpoint.uses_password && password.is_empty() {
             return Err(SshTunnelError::InvalidSetting("this SSH host uses a password, but none is saved".to_string()));

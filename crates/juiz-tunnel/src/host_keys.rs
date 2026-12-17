@@ -5,9 +5,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
 
-use crate::{SshEndpoint, SshTunnelError, SshTunnelOptions, process_runner, ssh_command};
-
-const SSH_KEYGEN: &str = "/usr/bin/ssh-keygen";
+use crate::{SshEndpoint, SshTunnelError, SshTunnelOptions, process_runner, ssh_command, system_command};
 
 /// A server's host keys, fetched so the user can decide whether to trust them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -24,6 +22,7 @@ pub struct HostKeyProbeResult {
 /// files, and returns that key for the user to confirm. Only key exchange is done with that hop;
 /// hops before it are used as they would be for a tunnel, so they must already be trusted.
 pub async fn probe(endpoint: &SshEndpoint, options: &SshTunnelOptions) -> Result<HostKeyProbeResult, SshTunnelError> {
+    system_command::check_supported(endpoint)?;
     let mut last_error = String::new();
     for hop in endpoint.hop_chain() {
         let (result, standard_error) = probe_single(&hop, options).await?;
@@ -55,7 +54,7 @@ async fn probe_single(
     }
 
     let listing =
-        process_runner::run(Path::new(SSH_KEYGEN), &["-l", "-f", known_hosts_path.as_str()], Duration::from_secs(5))
+        process_runner::run(&system_command::ssh_keygen(), &["-l", "-f", known_hosts_path.as_str()], Duration::from_secs(5))
             .await?;
     let fingerprints = non_empty_lines(&listing.standard_output);
     let result = HostKeyProbeResult { known_hosts_lines: lines, fingerprints, host: hop.host.clone() };

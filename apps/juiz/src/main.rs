@@ -1,5 +1,7 @@
 //! Juiz: a desktop client for MySQL, MariaDB and PostgreSQL.
 
+#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app_icon;
 mod app_state;
 mod assets;

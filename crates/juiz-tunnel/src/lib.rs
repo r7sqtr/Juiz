@@ -11,6 +11,7 @@ mod local_port;
 mod process_runner;
 pub mod ssh_command;
 pub mod ssm_command;
+mod system_command;
 mod tunnel;
 
 pub use endpoint::*;

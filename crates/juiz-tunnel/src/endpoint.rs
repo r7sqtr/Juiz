@@ -85,10 +85,10 @@ pub struct SshTunnelOptions {
 }
 
 impl SshTunnelOptions {
-    /// `/usr/bin/ssh` with `~/.ssh/config`, the given known_hosts files, and a ten-second connect timeout.
+    /// The system ssh with `~/.ssh/config`, the given known_hosts files, and a ten-second connect timeout.
     pub fn new(known_hosts_files: Vec<String>) -> Self {
         Self {
-            executable: PathBuf::from("/usr/bin/ssh"),
+            executable: crate::system_command::ssh(),
             config_file: None,
             known_hosts_files,
             connect_timeout: Duration::from_secs(10),
