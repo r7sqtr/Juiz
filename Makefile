@@ -1,7 +1,7 @@
 .PHONY: build test itest app run clean
 
 build:
-	cargo build --release -p juiz
+	RUSTFLAGS="$(RUSTFLAGS) --remap-path-prefix=$(HOME)=~" cargo build --locked --release -p juiz
 
 test:
 	cargo test --workspace

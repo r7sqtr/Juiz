@@ -17,9 +17,15 @@ $Dist = Join-Path $Root "dist"
 Push-Location $Root
 try {
     if ($BuildProfile -eq "release") {
-        cargo build --release -p juiz
+        $PreviousFlags = $env:RUSTFLAGS
+        $env:RUSTFLAGS = "$PreviousFlags --remap-path-prefix=$HOME=~".Trim()
+        try {
+            cargo build --locked --release -p juiz
+        } finally {
+            $env:RUSTFLAGS = $PreviousFlags
+        }
     } else {
-        cargo build -p juiz
+        cargo build --locked -p juiz
     }
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
 
@@ -37,6 +43,8 @@ try {
     if (Test-Path $Zip) { Remove-Item -Force $Zip }
     Compress-Archive -Path (Join-Path $Staging "*") -DestinationPath $Zip
     Remove-Item -Recurse -Force $Staging
+    $Hash = (Get-FileHash -Algorithm SHA256 $Zip).Hash.ToLowerInvariant()
+    Set-Content -Encoding ascii -Path "$Zip.sha256" -Value "$Hash  $(Split-Path -Leaf $Zip)"
     Write-Host "Built $Zip"
 } finally {
     Pop-Location
