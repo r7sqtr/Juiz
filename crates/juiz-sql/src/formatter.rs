@@ -51,12 +51,19 @@ impl Default for SqlFormatOptions {
     }
 }
 
+/// How deep parentheses may be nested in SQL that [`format`] changes.
+pub const MAXIMUM_DEPTH: usize = 200;
+
 /// Formats SQL in the common "one clause per line" style: each clause keyword (SELECT, FROM, WHERE, …) on its
 /// own line with its contents indented below it, list items one per line, AND/OR starting new lines, JOINs
 /// inside the FROM block, and subqueries indented inside their parentheses. Short parenthesized lists stay on
-/// one line. Strings, quoted identifiers and comments are kept verbatim.
+/// one line. Strings, quoted identifiers and comments are kept verbatim. SQL with parentheses nested more than
+/// [`MAXIMUM_DEPTH`] deep is returned as it is.
 pub fn format(sql: &str, kind: DatabaseKind, options: SqlFormatOptions) -> String {
     let tokens = tokens(sql, kind);
+    if nesting_depth(&tokens) > MAXIMUM_DEPTH {
+        return sql.to_string();
+    }
     let statements: Vec<String> = split_statements(&tokens)
         .into_iter()
         .map(|statement| {
@@ -152,6 +159,22 @@ const OBJECT_INTRODUCERS: &[&str] = &["TABLE", "VIEW", "INTO", "EXISTS", "INDEX"
 /// Whether an upper-cased word is a keyword or built-in function name the formatter knows.
 pub(crate) fn is_keyword(upper: &str) -> bool {
     ALL_KEYWORDS.contains(upper)
+}
+
+fn nesting_depth(tokens: &[Token<'_>]) -> usize {
+    let mut depth = 0usize;
+    let mut deepest = 0;
+    for token in tokens.iter().filter(|token| token.kind == TokenKind::Punctuation) {
+        match token.text {
+            "(" => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            ")" => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
 }
 
 fn split_statements<'a>(tokens: &[Token<'a>]) -> Vec<Vec<Token<'a>>> {
@@ -520,7 +543,7 @@ impl<'a> Printer<'a> {
             return false;
         }
         if self.last_was_unary {
-            return false;
+            return joins_into_operator(token);
         }
         if token.text != "(" {
             return true;
@@ -544,6 +567,11 @@ impl<'a> Printer<'a> {
             _ => true,
         }
     }
+}
+
+/// Whether `token` right after a `-` or `+` would be read as one operator or comment with it, as `- -1` would.
+fn joins_into_operator(token: &Token<'_>) -> bool {
+    matches!(token.kind, TokenKind::Symbol | TokenKind::LineComment | TokenKind::BlockComment) || token.text.starts_with('@')
 }
 
 /// What a token of SQL is.
@@ -833,6 +861,31 @@ mod tests {
                 "    AND c BETWEEN 1 AND 5",
             ])
         );
+    }
+
+    #[test]
+    fn keeps_repeated_signs_apart() {
+        for (sql, expression) in [
+            ("select - -1", "- -1"),
+            ("select 2 - - 1", "2 - -1"),
+            ("select - - -a", "- - -a"),
+            ("select + -1", "+ -1"),
+            ("select (- -1)", "(- -1)"),
+            ("select - @a", "- @a"),
+        ] {
+            for kind in DatabaseKind::ALL {
+                assert_eq!(format(sql, kind, SqlFormatOptions::default()), format!("SELECT\n    {expression}"), "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn returns_deeply_nested_sql_unchanged() {
+        let nested = |depth: usize| format!("select {}1{}", "(".repeat(depth), ")".repeat(depth));
+        assert!(format(&nested(MAXIMUM_DEPTH), DatabaseKind::MySql, SqlFormatOptions::default()).starts_with("SELECT\n"));
+        for sql in [nested(MAXIMUM_DEPTH + 1), nested(200_000), "(".repeat(200_000)] {
+            assert_eq!(format(&sql, DatabaseKind::PostgreSql, SqlFormatOptions::default()), sql);
+        }
     }
 
     #[test]

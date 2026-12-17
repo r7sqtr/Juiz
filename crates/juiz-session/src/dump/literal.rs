@@ -145,8 +145,13 @@ fn skip_account_part(bytes: &[u8], start: usize) -> usize {
 }
 
 /// A `DELIMITER` for a routine, trigger or event body that does not contain it.
-pub(super) fn body_delimiter(body: &str) -> &'static str {
-    [";;", "$$", "//", ";;;;", "$$$$"].into_iter().find(|candidate| !body.contains(candidate)).unwrap_or("$$$$$$$$")
+pub(super) fn body_delimiter(body: &str) -> String {
+    let usual = [";;", "$$", "//", ";;;;", "$$$$"].into_iter().find(|candidate| !body.contains(candidate));
+    let mut delimiter = usual.unwrap_or("$$$$$$$$").to_string();
+    while body.contains(&delimiter) {
+        delimiter.push('$');
+    }
+    delimiter
 }
 
 #[cfg(test)]
@@ -218,5 +223,7 @@ mod tests {
     fn picks_a_delimiter_missing_from_the_body() {
         assert_eq!(body_delimiter("BEGIN SELECT 1; END"), ";;");
         assert_eq!(body_delimiter("BEGIN SELECT ';;'; END"), "$$");
+        assert_eq!(body_delimiter(";;;; // $$$$"), "$$$$$$$$");
+        assert_eq!(body_delimiter(&format!(";;;; // {}", "$".repeat(12))), "$".repeat(13));
     }
 }

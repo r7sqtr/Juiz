@@ -57,6 +57,7 @@ struct RunnerState {
 pub struct QueryRunner {
     connection: Connection,
     row_limit: usize,
+    guard: Option<String>,
     state: Arc<Mutex<RunnerState>>,
 }
 
@@ -64,7 +65,14 @@ impl QueryRunner {
     pub const DEFAULT_ROW_LIMIT: usize = 10_000;
 
     pub fn new(connection: Connection, row_limit: usize) -> Self {
-        Self { connection, row_limit, state: Arc::new(Mutex::new(RunnerState::default())) }
+        Self { connection, row_limit, guard: None, state: Arc::new(Mutex::new(RunnerState::default())) }
+    }
+
+    /// Runs `sql` before every statement, and no statement after it fails. Keeps a read-only session read-only even if
+    /// a statement before it changed the session.
+    pub fn guarded_by(mut self, sql: Option<String>) -> Self {
+        self.guard = sql;
+        self
     }
 
     pub fn connection(&self) -> &Connection {
@@ -88,6 +96,15 @@ impl QueryRunner {
         }
         for (index, statement) in statements.into_iter().enumerate() {
             if self.is_cancel_requested() || results.is_closed() {
+                break;
+            }
+            if let Some(guard) = &self.guard
+                && let Err(error) = self.connection.execute(guard).await
+            {
+                let mut result = StatementResult::new(index, statement, Duration::ZERO);
+                let message = format!("Not run: the connection could not be made read-only. {}", error.message);
+                result.error = Some(DatabaseError::new(ErrorKind::ConnectionFailed, message));
+                let _ = results.send(result);
                 break;
             }
             if !self.execute(statement, index, &results).await {

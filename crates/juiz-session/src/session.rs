@@ -4,9 +4,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use juiz_core::{ConnectionConfiguration, DatabaseError, DatabaseKind, ErrorKind};
-use juiz_db::Connection;
+use juiz_db::{Connection, RouteCheck};
 use juiz_store::{ConnectionProfile, SafeMode, application_support_directory};
 use juiz_tunnel::{HostKeyProbeResult, PortForwarder, SshTunnel, SshTunnelError, SshTunnelOptions, SsmTunnel, host_keys};
+
+const TUNNEL_STOPPED: &str = "The SSH or AWS tunnel stopped.";
 
 /// Whether a session can still reach its server.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,7 +110,13 @@ impl DatabaseSession {
     }
 
     async fn connect_with(&self, configuration: ConnectionConfiguration, read_only: Option<bool>) -> Result<Connection, DatabaseError> {
-        let connection = Connection::connect(&configuration).await?;
+        let connection = match &self.tunnel {
+            Some(tunnel) => {
+                ensure_tunnel(tunnel.as_ref()).await?;
+                Connection::connect_through(&configuration, route_check(tunnel)).await?
+            }
+            None => Connection::connect(&configuration).await?,
+        };
         if read_only.unwrap_or(self.profile.safe_mode == SafeMode::ReadOnly)
             && let Err(error) = make_read_only(&connection).await
         {
@@ -127,7 +135,7 @@ impl DatabaseSession {
     /// A statement already running on the connection delays the answer, so call it while the connection is idle.
     pub async fn check_health(&self, timeout: Duration) -> SessionHealth {
         if !self.is_tunnel_running() {
-            return SessionHealth::Lost("The SSH or AWS tunnel stopped.".into());
+            return SessionHealth::Lost(TUNNEL_STOPPED.into());
         }
         match tokio::time::timeout(timeout, self.connection.execute("SELECT 1")).await {
             Ok(Ok(_)) => SessionHealth::Alive,
@@ -143,6 +151,23 @@ impl DatabaseSession {
             tunnel.stop().await;
         }
     }
+}
+
+/// Fails unless `tunnel` is running and serves its local port itself. The database password must not be sent to the
+/// port otherwise, because any program can take it once the tunnel is gone.
+async fn ensure_tunnel(tunnel: &dyn PortForwarder) -> Result<(), DatabaseError> {
+    let outcome = if tunnel.is_running() { tunnel.verify().await } else { Err(SshTunnelError::Stopped) };
+    match outcome {
+        Ok(()) => Ok(()),
+        Err(SshTunnelError::Stopped) => Err(DatabaseError::new(ErrorKind::ConnectionFailed, TUNNEL_STOPPED)),
+        Err(error) => Err(SessionError::Tunnel(error).into()),
+    }
+}
+
+/// Tells a connection whether its tunnel still runs, without keeping the tunnel open.
+fn route_check(tunnel: &Arc<dyn PortForwarder>) -> RouteCheck {
+    let tunnel = Arc::downgrade(tunnel);
+    Arc::new(move || tunnel.upgrade().is_some_and(|tunnel| tunnel.is_running()))
 }
 
 /// The statement that makes later transactions on a connection read-only or writable.
@@ -197,7 +222,11 @@ impl SessionFactory {
             None => None,
         };
         let configuration = profile.connection_configuration(password, tunnel_port);
-        let connection = match Connection::connect(&configuration).await {
+        let outcome = match &tunnel {
+            Some(tunnel) => Connection::connect_through(&configuration, route_check(tunnel)).await,
+            None => Connection::connect(&configuration).await,
+        };
+        let connection = match outcome {
             Ok(connection) => connection,
             Err(error) => {
                 if let Some(tunnel) = &tunnel {
@@ -245,7 +274,66 @@ impl SessionFactory {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use juiz_tunnel::ForwarderFuture;
+
     use super::*;
+
+    struct FakeTunnel {
+        running: AtomicBool,
+        verification: Result<(), SshTunnelError>,
+    }
+
+    impl FakeTunnel {
+        fn new(running: bool, verification: Result<(), SshTunnelError>) -> Self {
+            Self { running: AtomicBool::new(running), verification }
+        }
+    }
+
+    impl PortForwarder for FakeTunnel {
+        fn start(&self) -> ForwarderFuture<'_, Result<u16, SshTunnelError>> {
+            Box::pin(async { Ok(40000) })
+        }
+
+        fn stop(&self) -> ForwarderFuture<'_, ()> {
+            Box::pin(async { self.running.store(false, Ordering::SeqCst) })
+        }
+
+        fn is_running(&self) -> bool {
+            self.running.load(Ordering::SeqCst)
+        }
+
+        fn verify(&self) -> ForwarderFuture<'_, Result<(), SshTunnelError>> {
+            Box::pin(async { self.verification.clone() })
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_to_connect_unless_the_tunnel_serves_its_port() {
+        assert_eq!(ensure_tunnel(&FakeTunnel::new(true, Ok(()))).await, Ok(()));
+        assert_eq!(ensure_tunnel(&FakeTunnel::new(false, Ok(()))).await.unwrap_err().message, TUNNEL_STOPPED);
+        let stopped = FakeTunnel::new(true, Err(SshTunnelError::Stopped));
+        assert_eq!(ensure_tunnel(&stopped).await.unwrap_err().message, TUNNEL_STOPPED);
+
+        let error = ensure_tunnel(&FakeTunnel::new(true, Err(SshTunnelError::ListenerNotOwned { port: 40000 }))).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::ConnectionFailed);
+        assert!(error.message.contains("40000"));
+    }
+
+    #[tokio::test]
+    async fn route_check_follows_the_tunnel_without_keeping_it_open() {
+        let tunnel: Arc<dyn PortForwarder> = Arc::new(FakeTunnel::new(true, Ok(())));
+        let check = route_check(&tunnel);
+        assert!(check());
+        tunnel.stop().await;
+        assert!(!check());
+
+        let tunnel: Arc<dyn PortForwarder> = Arc::new(FakeTunnel::new(true, Ok(())));
+        let check = route_check(&tunnel);
+        drop(tunnel);
+        assert!(!check());
+    }
 
     #[test]
     fn writes_session_access_statements_for_each_engine() {

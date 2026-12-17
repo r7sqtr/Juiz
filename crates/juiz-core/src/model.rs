@@ -61,6 +61,8 @@ pub struct ConnectionConfiguration {
     /// The host name to verify the server certificate against when it differs from `host`,
     /// for example when connecting through an SSH tunnel on `127.0.0.1`.
     pub tls_server_name: Option<String>,
+    /// A PEM file of certificate authorities that [`TlsMode::VerifyFull`] trusts besides the system trust store.
+    pub tls_ca_file: Option<String>,
     pub connect_timeout: Duration,
 }
 
@@ -76,6 +78,7 @@ impl ConnectionConfiguration {
             database: None,
             tls_mode: TlsMode::Disabled,
             tls_server_name: None,
+            tls_ca_file: None,
             connect_timeout: Duration::from_secs(10),
         }
     }

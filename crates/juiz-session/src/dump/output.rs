@@ -1,14 +1,13 @@
 //! The dump file, written on a blocking thread while the dump reads the next rows.
 
-use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use juiz_db::Bytes;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use super::{DumpError, TransferProgress};
+use super::{DumpError, PendingFile, TransferProgress};
 
 /// Small writes are gathered until there is this much to hand to the writing thread.
 const CHUNK: usize = 1024 * 1024;
@@ -16,7 +15,7 @@ const CHUNK: usize = 1024 * 1024;
 const QUEUE: usize = 16;
 
 pub(super) struct Output {
-    path: PathBuf,
+    file: PendingFile,
     pending: Vec<u8>,
     sender: Option<mpsc::Sender<Bytes>>,
     writer: Option<JoinHandle<std::io::Result<()>>>,
@@ -25,19 +24,19 @@ pub(super) struct Output {
 }
 
 impl Output {
-    /// Creates or truncates `path`, readable only by the user since a dump holds data.
+    /// Starts a [`PendingFile`] for `path`, so that a file already there is replaced only by a whole dump.
     pub(super) fn create(path: &Path, progress: TransferProgress) -> Result<Self, DumpError> {
-        let file = open_private(path)?;
+        let file = PendingFile::create(path)?;
+        let writable = file.writer()?;
         let (sender, mut receiver) = mpsc::channel::<Bytes>(QUEUE);
         let writer = tokio::task::spawn_blocking(move || {
-            let mut file = BufWriter::with_capacity(CHUNK, file);
+            let mut file = BufWriter::with_capacity(CHUNK, writable);
             while let Some(chunk) = receiver.blocking_recv() {
                 file.write_all(&chunk)?;
             }
-            file.flush()?;
-            file.get_ref().sync_all()
+            file.flush()
         });
-        Ok(Self { path: path.to_path_buf(), pending: Vec::with_capacity(CHUNK + 4096), sender: Some(sender), writer: Some(writer), written: 0, progress })
+        Ok(Self { file, pending: Vec::with_capacity(CHUNK + 4096), sender: Some(sender), writer: Some(writer), written: 0, progress })
     }
 
     /// Adds `text` to the file. Call [`Output::flush_if_full`] now and then to hand it on.
@@ -96,55 +95,36 @@ impl Output {
         }
     }
 
-    /// Writes what is left, closes the file and returns its size. The file is removed when this fails.
+    /// Writes what is left, puts the file in its place and returns its size. When this fails, the file is removed and
+    /// one that was there before stays.
     pub(super) async fn finish(mut self) -> Result<u64, DumpError> {
         if let Err(error) = self.flush().await {
             self.abandon().await;
             return Err(error);
         }
         self.sender = None;
-        let outcome = match self.writer.take() {
-            Some(writer) => writer.await.unwrap_or_else(|_| Err(std::io::Error::other("Writing the dump file stopped unexpectedly."))),
-            None => Ok(()),
-        };
-        match outcome {
-            Ok(()) => Ok(self.written),
-            Err(error) => {
-                let _ = std::fs::remove_file(&self.path);
-                Err(DumpError::Io(error.to_string()))
-            }
+        let stopped = || std::io::Error::other("Writing the dump file stopped unexpectedly.");
+        if let Some(writer) = self.writer.take() {
+            writer.await.unwrap_or_else(|_| Err(stopped()))?;
         }
+        let file = self.file;
+        tokio::task::spawn_blocking(move || file.commit()).await.unwrap_or_else(|_| Err(stopped()))?;
+        Ok(self.written)
     }
 
-    /// Stops writing and removes the file.
+    /// Stops writing and removes the file. One that was there before stays.
     pub(super) async fn abandon(mut self) {
         self.sender = None;
         if let Some(writer) = self.writer.take() {
             let _ = writer.await;
         }
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-fn open_private(path: &Path) -> std::io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        options.mode(0o600);
-        let file = options.open(path)?;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        Ok(file)
-    }
-    #[cfg(not(unix))]
-    {
-        options.open(path)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     fn temporary_path(name: &str) -> PathBuf {
@@ -180,5 +160,23 @@ mod tests {
         output.push_owned(b"partial".to_vec()).await.unwrap();
         output.abandon().await;
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_dump_keeps_the_file_that_was_there() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("backup.sql");
+        std::fs::write(&path, "yesterday").unwrap();
+        let mut output = Output::create(&path, TransferProgress::new()).unwrap();
+        output.push_owned(b"partial".to_vec()).await.unwrap();
+        output.abandon().await;
+        assert_eq!(std::fs::read(&path).unwrap(), b"yesterday");
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
+
+        let mut output = Output::create(&path, TransferProgress::new()).unwrap();
+        output.push_str("today");
+        assert_eq!(output.finish().await.unwrap(), 5);
+        assert_eq!(std::fs::read(&path).unwrap(), b"today");
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
     }
 }

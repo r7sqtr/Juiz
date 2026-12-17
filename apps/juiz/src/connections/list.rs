@@ -14,7 +14,7 @@ use uuid::Uuid;
 use super::LibraryEvent;
 use super::appearance::{
     CONTROL_HEIGHT, FIELD_HEIGHT, SMALL_TEXT, TEXT, default_button, empty_state, engine_mark, engine_with_version, icon_button, menu_entry, push_button, route, row_selection, safe_mode_title,
-    separator, short_route, tag_label, text_width,
+    separator, short_route, tag_label, text_width, tls_summary,
 };
 use super::library::{Category, ConnectionLibrary, LibraryError, ProfileSection, connected_at_text, display_order, now_seconds, recent_text, sections, store_error_message};
 use crate::app_state::AppState;
@@ -255,14 +255,17 @@ impl ConnectionListView {
             return;
         };
         let message = trf("Delete %@?", &[&profile.name]);
-        let detail = tr("The saved password is removed from the keychain as well.");
+        let detail = tr("The saved password, query history and query tabs of this connection are removed as well.");
         let answer = window.prompt(PromptLevel::Warning, &message, Some(detail.as_ref()), &[PromptButton::Ok(tr("Delete")), PromptButton::Cancel(tr("Cancel"))], cx);
         cx.spawn_in(window, async move |this, cx| {
             if answer.await != Ok(0) {
                 return;
             }
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.perform(window, cx, |library| library.delete(id)).is_some() && this.selection == Some(id) {
+                cx.default_global::<super::DeletedConnections>().0.insert(id);
+                if this.perform(window, cx, |library| library.delete(id)).is_none() {
+                    cx.default_global::<super::DeletedConnections>().0.remove(&id);
+                } else if this.selection == Some(id) {
                     this.selection = None;
                 }
             });
@@ -831,6 +834,7 @@ impl ConnectionListView {
                     (tr("Database"), profile.database.clone().unwrap_or_default(), true),
                     (tr("User"), profile.username.clone(), true),
                     (tr("Via"), route(&profile), false),
+                    ("TLS".into(), tls_summary(&profile).to_string(), false),
                     (tr("Safe Mode"), safe_mode_title(profile.safe_mode).to_string(), false),
                     (tr("Last connected"), last, false),
                 ];

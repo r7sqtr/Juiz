@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use juiz_core::change_set::{ChangeSet, EditedValue};
-use juiz_core::schema_change::{self, SchemaChange, TableChange};
+use juiz_core::schema_change::{self, SchemaChange, TableChange, UnsafeDefinition};
 use juiz_core::{
     ColumnDefinition, ColumnFilter, ColumnSort, DatabaseError, DatabaseKind, ErrorKind, FilterOperator, ForeignKeyDefinition, IndexDefinition, QueryResult, RowFilter, SchemaObject,
     SchemaObjectKind, SqlDialect, TablePageRequest, TriggerDefinition,
@@ -283,6 +283,11 @@ impl Workspace {
         self.current_database.clone().or_else(|| self.profile().database.clone()).unwrap_or_default()
     }
 
+    /// What confirmations on production ask for: the database, or the host when none is selected.
+    pub fn confirmation_name(&self) -> String {
+        crate::confirm::name_to_type(&self.database_name(), self.profile())
+    }
+
     /// The schema whose objects the sidebar lists: the database on MySQL, the schema on PostgreSQL.
     pub fn browsing_schema(&self) -> Option<String> {
         match self.kind() {
@@ -535,9 +540,8 @@ impl Workspace {
                     }
                     Some(Err(error)) => {
                         crate::trace::mark("workspace: request failed");
-                        eprintln!("juiz: {}: {error}", this.profile().name);
                         let lost = error.kind == ErrorKind::ConnectionFailed;
-                        this.error_message = Some(error.to_string());
+                        this.error_message = Some(tr(&error.to_string()).to_string());
                         if lost {
                             this.check_connection(cx);
                         }
@@ -621,7 +625,7 @@ impl Workspace {
                         this.start(cx);
                     }
                     Ok(None) => {}
-                    Err(error) => this.error_message = Some(error.to_string()),
+                    Err(error) => this.error_message = Some(tr(&error.to_string()).to_string()),
                 }
                 cx.notify();
             });
@@ -634,11 +638,26 @@ impl Workspace {
         let previous = std::mem::replace(&mut self.session, replacement);
         let override_differs = self.safe_mode_override.is_some() && (self.safe_mode() == SafeMode::ReadOnly) != (self.profile().safe_mode == SafeMode::ReadOnly);
         if override_differs {
-            let connection = self.connection().clone();
-            let sql = session_access_sql(self.kind(), self.safe_mode() == SafeMode::ReadOnly);
-            runtime::handle().spawn(async move {
-                let _ = connection.execute(&sql).await;
-            });
+            let session = self.session.clone();
+            let is_read_only = self.safe_mode() == SafeMode::ReadOnly;
+            let sql = session_access_sql(self.kind(), is_read_only);
+            cx.spawn(async move |this, cx| {
+                let outcome = runtime::spawn(async move {
+                    let outcome = session.connection().execute(&sql).await;
+                    if outcome.is_err() && is_read_only {
+                        session.close().await;
+                    }
+                    outcome
+                })
+                .await;
+                if let Some(Err(error)) = outcome {
+                    let _ = this.update(cx, |this, cx| {
+                        this.error_message = Some(trf("Could not change safe mode: %@", &[&error]).to_string());
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
         }
         runtime::handle().spawn(async move { previous.close().await });
         cx.emit(WorkspaceEvent::SessionReplaced);
@@ -1324,7 +1343,19 @@ impl Workspace {
         let Some(object) = &self.opened_object else {
             return;
         };
-        let statements = change.statements(&object.table_reference(), &self.dialect());
+        let statements = match change.checked_statements(&object.table_reference(), &self.dialect()) {
+            Ok(statements) => statements,
+            Err(UnsafeDefinition::TypeName(text)) => {
+                let message = trf("The column type contains a semicolon, a comma, a comment, or an unclosed quote or parenthesis: %@", &[&text]);
+                self.set_error(Some(message.to_string()), cx);
+                return;
+            }
+            Err(UnsafeDefinition::OnUpdate(text)) => {
+                let message = trf("The ON UPDATE value contains a semicolon, a comma, a comment, or an unclosed quote or parenthesis: %@", &[&text]);
+                self.set_error(Some(message.to_string()), cx);
+                return;
+            }
+        };
         if statements.is_empty() {
             self.set_error(Some(tr("Nothing to change.").to_string()), cx);
             return;

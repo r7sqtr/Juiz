@@ -672,7 +672,7 @@ fn draft(favorite: &Favorite, id: Uuid, ssh_uses_password: bool) -> ConnectionDr
     }
     draft.username = favorite.user.clone();
     draft.database = favorite.database.clone();
-    draft.tls_mode = if favorite.use_ssl { TlsMode::Required } else { TlsMode::Disabled };
+    draft.set_tls_mode(if favorite.use_ssl { TlsMode::Required } else { TlsMode::Disabled });
     draft.group = favorite.folder.clone().unwrap_or_default();
     if let Some(color) = tag_color(favorite.color_index) {
         draft.tag_name = tag_name(color).to_string();

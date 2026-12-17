@@ -59,7 +59,7 @@ async fn runs_a_script_then_edits_and_commits_its_result() {
         let selected = preferred_result(&results).and_then(|id| results.iter().find(|result| result.id == id)).unwrap_or_else(|| panic!("port {port}: no result"));
         assert!(selected.has_result_set(), "port {port}");
         assert_eq!(selected.rows.len(), 2, "port {port}");
-        let entries = history_entries(&statements, &results, Some("juiz_test"));
+        let entries = history_entries(&statements, &results, Some("juiz_test"), connection.kind());
         assert_eq!(entries.len(), 4, "port {port}");
         assert!(entries.iter().all(|entry| entry.succeeded), "port {port}");
 

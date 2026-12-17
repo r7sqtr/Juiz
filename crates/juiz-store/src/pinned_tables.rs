@@ -5,7 +5,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use uuid::Uuid;
 
 use crate::StoreError;
-use crate::files::{sorted_json, uuid_string, write_private_file};
+use crate::files::{create_private_directory, sorted_json, uuid_string, write_private_file};
 
 /// Keeps the tables pinned to the top of the sidebar, per connection and schema, in one small file.
 #[derive(Debug)]
@@ -47,8 +47,23 @@ impl PinnedTableStore {
         }
         let data = sorted_json(pinned, false)?;
         if let Some(parent) = self.file_path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
+            create_private_directory(parent)?;
         }
+        write_private_file(&self.file_path, &data)?;
+        Ok(())
+    }
+
+    /// Forgets everything saved for a connection.
+    pub fn forget_connection(&self, profile_id: Uuid) -> Result<(), StoreError> {
+        let mut cache = self.lock();
+        let pinned = Self::loaded(&mut cache, &self.file_path);
+        let prefix = format!("{}\u{1F}", uuid_string(profile_id));
+        let count = pinned.len();
+        pinned.retain(|key, _| !key.starts_with(&prefix));
+        if pinned.len() == count {
+            return Ok(());
+        }
+        let data = sorted_json(pinned, false)?;
         write_private_file(&self.file_path, &data)?;
         Ok(())
     }

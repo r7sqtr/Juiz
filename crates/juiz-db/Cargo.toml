@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 juiz-core.workspace = true
+juiz-sql.workspace = true
 tokio.workspace = true
 mysql_async = { workspace = true, features = ["minimal-rust", "rustls-tls", "ring", "tls12"] }
 postgres-protocol = "0.6.12"

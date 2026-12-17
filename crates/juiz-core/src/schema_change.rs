@@ -1,4 +1,25 @@
+use std::fmt;
+
 use crate::{ColumnDefinition, DatabaseKind, SqlDialect, TableReference};
+
+/// Part of a column definition that is written into the statement as it is and would not stay within its place there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnsafeDefinition {
+    TypeName(String),
+    OnUpdate(String),
+}
+
+impl fmt::Display for UnsafeDefinition {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (part, text) = match self {
+            UnsafeDefinition::TypeName(text) => ("column type", text),
+            UnsafeDefinition::OnUpdate(text) => ("ON UPDATE value", text),
+        };
+        write!(formatter, "The {part} contains a semicolon, a comma, a comment, or an unclosed quote or parenthesis: {text}")
+    }
+}
+
+impl std::error::Error for UnsafeDefinition {}
 
 /// A column as the structure editor's form describes it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -34,12 +55,18 @@ pub enum SchemaChange {
 }
 
 impl SchemaChange {
-    /// The ALTER TABLE, CREATE INDEX and DROP INDEX statements that make this change to `table`.
+    /// The statements of [`SchemaChange::checked_statements`], or none when the change is refused.
     pub fn statements(&self, table: &TableReference, dialect: &SqlDialect) -> Vec<String> {
+        self.checked_statements(table, dialect).unwrap_or_default()
+    }
+
+    /// The ALTER TABLE, CREATE INDEX and DROP INDEX statements that make this change to `table`. Refuses a type name
+    /// or an ON UPDATE value that could end the statement or hide the rest of it. A default expression is not checked.
+    pub fn checked_statements(&self, table: &TableReference, dialect: &SqlDialect) -> Result<Vec<String>, UnsafeDefinition> {
         let target = dialect.qualified_name(table);
-        match self {
+        Ok(match self {
             SchemaChange::AddColumn(draft) => {
-                let mut statements = vec![format!("ALTER TABLE {target} ADD COLUMN {}", column_definition(draft, None, dialect))];
+                let mut statements = vec![format!("ALTER TABLE {target} ADD COLUMN {}", column_definition(draft, None, dialect)?)];
                 if let (DatabaseKind::PostgreSql, Some(comment)) = (dialect.kind, non_empty(draft.comment.as_deref())) {
                     statements.push(format!(
                         "COMMENT ON COLUMN {target}.{} IS {}",
@@ -53,9 +80,9 @@ impl SchemaChange {
                 DatabaseKind::MySql => vec![format!(
                     "ALTER TABLE {target} CHANGE COLUMN {} {}",
                     dialect.quote_identifier(&original.name),
-                    column_definition(draft, Some(original), dialect)
+                    column_definition(draft, Some(original), dialect)?
                 )],
-                DatabaseKind::PostgreSql => postgres_modification(original, draft, &target, dialect),
+                DatabaseKind::PostgreSql => postgres_modification(original, draft, &target, dialect)?,
             },
             SchemaChange::DropColumn(name) => vec![format!("ALTER TABLE {target} DROP COLUMN {}", dialect.quote_identifier(name))],
             SchemaChange::AddIndex { name, columns, is_unique } => {
@@ -73,7 +100,7 @@ impl SchemaChange {
                     vec![format!("DROP INDEX {}", dialect.qualified_name(&TableReference::new(table.schema.clone(), name.clone())))]
                 }
             },
-        }
+        })
     }
 }
 
@@ -124,14 +151,16 @@ fn non_empty(text: Option<&str>) -> Option<&str> {
     text.filter(|text| !text.is_empty())
 }
 
-fn column_definition(draft: &ColumnDraft, original: Option<&ColumnDefinition>, dialect: &SqlDialect) -> String {
+fn column_definition(draft: &ColumnDraft, original: Option<&ColumnDefinition>, dialect: &SqlDialect) -> Result<String, UnsafeDefinition> {
+    checked_type_name(draft, dialect)?;
     let mut parts = vec![dialect.quote_identifier(&draft.name), draft.type_name.clone()];
     if dialect.kind == DatabaseKind::MySql
         && let Some(original) = original
         && let Some(collation) = &original.collation
         && original.type_name.to_lowercase() == draft.type_name.to_lowercase()
     {
-        parts.push(format!("COLLATE {collation}"));
+        let is_word = !collation.is_empty() && collation.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+        parts.push(if is_word { format!("COLLATE {collation}") } else { format!("COLLATE {}", dialect.quote_identifier(collation)) });
     }
     parts.push(if draft.is_nullable { "NULL" } else { "NOT NULL" }.to_string());
     if let Some(default_expression) = non_empty(draft.default_expression.as_deref().map(str::trim)) {
@@ -143,13 +172,56 @@ fn column_definition(draft: &ColumnDraft, original: Option<&ColumnDefinition>, d
             parts.push("AUTO_INCREMENT".to_string());
         }
         if let Some(on_update) = extra.and_then(|extra| text_after_ignoring_ascii_case(extra, "on update ")) {
+            if !stays_in_place(on_update, dialect) {
+                return Err(UnsafeDefinition::OnUpdate(on_update.to_string()));
+            }
             parts.push(format!("ON UPDATE {on_update}"));
         }
         if let Some(comment) = non_empty(draft.comment.as_deref()) {
             parts.push(format!("COMMENT {}", dialect.string_literal(comment)));
         }
     }
-    parts.join(" ")
+    Ok(parts.join(" "))
+}
+
+fn checked_type_name<'a>(draft: &'a ColumnDraft, dialect: &SqlDialect) -> Result<&'a str, UnsafeDefinition> {
+    if stays_in_place(&draft.type_name, dialect) { Ok(&draft.type_name) } else { Err(UnsafeDefinition::TypeName(draft.type_name.clone())) }
+}
+
+/// Whether `text` written into a statement leaves what comes after it as it is: no `;`, comment, or comma outside
+/// quotes and parentheses, and every quote and parenthesis closed. A `\` in a PostgreSQL string is refused, since it
+/// escapes only in some of them.
+fn stays_in_place(text: &str, dialect: &SqlDialect) -> bool {
+    let is_mysql = dialect.kind == DatabaseKind::MySql;
+    let mut quote = None;
+    let mut closers = Vec::new();
+    let mut dollars = 0;
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        let next = characters.peek().copied();
+        match (quote, character) {
+            (_, '\0') => return false,
+            (Some(open), _) if character == open => quote = None,
+            (Some('\'' | '"'), '\\') if dialect.backslash_escapes => {
+                characters.next();
+            }
+            (Some('\''), '\\') if !is_mysql => return false,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(character),
+            (None, '`') if is_mysql => quote = Some(character),
+            (None, '(') => closers.push(')'),
+            (None, '[') => closers.push(']'),
+            (None, ')' | ']') if closers.pop() != Some(character) => return false,
+            (None, ',') if closers.is_empty() => return false,
+            (None, ';') => return false,
+            (None, '#') if is_mysql => return false,
+            (None, '-') if next == Some('-') => return false,
+            (None, '/') if next == Some('*') => return false,
+            (None, '$') => dollars += 1,
+            _ => {}
+        }
+    }
+    quote.is_none() && closers.is_empty() && dollars < 2
 }
 
 fn text_after_ignoring_ascii_case<'a>(text: &'a str, needle: &str) -> Option<&'a str> {
@@ -158,14 +230,19 @@ fn text_after_ignoring_ascii_case<'a>(text: &'a str, needle: &str) -> Option<&'a
     text.get(start + needle.len()..)
 }
 
-fn postgres_modification(original: &ColumnDefinition, draft: &ColumnDraft, target: &str, dialect: &SqlDialect) -> Vec<String> {
+fn postgres_modification(
+    original: &ColumnDefinition,
+    draft: &ColumnDraft,
+    target: &str,
+    dialect: &SqlDialect,
+) -> Result<Vec<String>, UnsafeDefinition> {
     let mut statements = Vec::new();
     let column = dialect.quote_identifier(&draft.name);
     if original.name != draft.name {
         statements.push(format!("ALTER TABLE {target} RENAME COLUMN {} TO {column}", dialect.quote_identifier(&original.name)));
     }
     if original.type_name != draft.type_name {
-        statements.push(format!("ALTER TABLE {target} ALTER COLUMN {column} TYPE {}", draft.type_name));
+        statements.push(format!("ALTER TABLE {target} ALTER COLUMN {column} TYPE {}", checked_type_name(draft, dialect)?));
     }
     if original.is_nullable != draft.is_nullable {
         let action = if draft.is_nullable { "DROP NOT NULL" } else { "SET NOT NULL" };
@@ -183,7 +260,7 @@ fn postgres_modification(original: &ColumnDefinition, draft: &ColumnDraft, targe
         let literal = new_comment.map_or_else(|| "NULL".to_string(), |comment| dialect.string_literal(comment));
         statements.push(format!("COMMENT ON COLUMN {target}.{column} IS {literal}"));
     }
-    statements
+    Ok(statements)
 }
 
 fn is_numeric(type_name: &str) -> bool {
@@ -271,6 +348,47 @@ mod tests {
                 .statements(&table(), &postgres())
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn refuses_types_that_leave_their_place() {
+        let add = |type_name: &str, dialect: &SqlDialect| {
+            SchemaChange::AddColumn(ColumnDraft::new("c", type_name, true, None, None)).checked_statements(&table(), dialect)
+        };
+        for type_name in ["int; SELECT 1", "int -- x", "int /* x", "int, ADD COLUMN d int", "int)", "varchar(10", "enum('a", "int\0"] {
+            for dialect in [mysql(), postgres()] {
+                let refused = Err(UnsafeDefinition::TypeName(type_name.to_string()));
+                assert_eq!(add(type_name, &dialect), refused, "{type_name}");
+                assert!(SchemaChange::AddColumn(ColumnDraft::new("c", type_name, true, None, None)).statements(&table(), &dialect).is_empty());
+                let modify = SchemaChange::ModifyColumn { original: definition("c", "int", true, None, false), draft: ColumnDraft::new("c", type_name, true, None, None) };
+                assert_eq!(modify.checked_statements(&table(), &dialect), refused, "{type_name}");
+            }
+        }
+        assert!(add("int # x", &mysql()).is_err());
+        assert!(add(r"enum('a\'; SELECT 1 -- ')", &SqlDialect::new(DatabaseKind::MySql, false)).is_err());
+        assert!(add("$$'$$; SELECT 1 '", &postgres()).is_err());
+        assert!(add(r"int DEFAULT E'\''; SELECT 1 --'", &postgres()).is_err());
+
+        for type_name in ["enum('a;b','--','/*','it''s, (')", "decimal(10,2) unsigned", r"set('a\'; b')", "varchar(10) CHARACTER SET utf8mb4"] {
+            assert_eq!(add(type_name, &mysql()).unwrap(), [format!("ALTER TABLE `app`.`people` ADD COLUMN `c` {type_name} NULL")]);
+        }
+        for type_name in ["timestamp(3) with time zone", "int[][]", "numeric(10, 2)[3]", r#""odd;type""#, r#"app."my""type--""#, "my$type"] {
+            assert_eq!(add(type_name, &postgres()).unwrap(), [format!(r#"ALTER TABLE "app"."people" ADD COLUMN "c" {type_name} NULL"#)]);
+        }
+    }
+
+    #[test]
+    fn quotes_odd_collations_and_refuses_odd_on_update_values() {
+        let change = |collation: &str, extra: &str| {
+            let original = ColumnDefinition { collation: some(collation), extra: some(extra), ..definition("c", "text", true, None, false) };
+            SchemaChange::ModifyColumn { original, draft: ColumnDraft::new("c", "text", true, None, None) }.checked_statements(&table(), &mysql())
+        };
+
+        assert_eq!(
+            change("x; SELECT `1", "on update current_timestamp()").unwrap(),
+            ["ALTER TABLE `app`.`people` CHANGE COLUMN `c` `c` text COLLATE `x; SELECT ``1` NULL ON UPDATE current_timestamp()"]
+        );
+        assert_eq!(change("utf8mb4_bin", "on update NOW(); SELECT 1"), Err(UnsafeDefinition::OnUpdate("NOW(); SELECT 1".into())));
     }
 
     #[test]

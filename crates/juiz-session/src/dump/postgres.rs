@@ -7,7 +7,7 @@ use juiz_core::CellValue;
 use juiz_db::Connection;
 
 use super::literal::postgres_string;
-use super::{CancelToken, DumpError, DumpObjectKind, DumpSelection, DumpSummary, DumpableTable, Omission, Output, TransferProgress, dependency_order, unless_cancelled};
+use super::{CancelToken, DumpError, DumpObjectKind, DumpSelection, DumpSummary, DumpableTable, Omission, Output, TransferProgress, comment_line, dependency_order, heading, unless_cancelled};
 
 /// The oldest server whose catalog the dump reads: `prokind`, `conparentid` and stored partitions.
 const OLDEST_SERVER: i64 = 110_000;
@@ -104,7 +104,8 @@ struct Constraint {
 
 /// The tables of `schema` a dump writes: plain and partitioned tables, partitions included.
 pub(super) async fn dumpable_tables(connection: &Connection, schema: &str, cancel: &CancelToken) -> Result<Vec<DumpableTable>, DumpError> {
-    let found = rows(connection, &format!("SELECT n.oid, current_setting('server_version_num')::integer FROM pg_namespace n WHERE n.nspname = {}", postgres_string(schema)), cancel).await?;
+    let name = connection.dialect().string_literal(schema);
+    let found = rows(connection, &format!("SELECT n.oid, pg_catalog.current_setting('server_version_num')::integer FROM pg_catalog.pg_namespace n WHERE n.nspname = {name}"), cancel).await?;
     if found.is_empty() {
         return Err(missing_schema(schema));
     }
@@ -127,12 +128,13 @@ pub(super) async fn dump(
     progress: &TransferProgress,
     cancel: &CancelToken,
 ) -> Result<DumpSummary, DumpError> {
-    let version = cell(&rows(connection, "SELECT current_setting('server_version_num')::integer", cancel).await?, 0, 0).parse::<i64>().unwrap_or(0);
+    let version = cell(&rows(connection, "SELECT pg_catalog.current_setting('server_version_num')::integer", cancel).await?, 0, 0).parse::<i64>().unwrap_or(0);
     if version < OLDEST_SERVER {
         return Err(DumpError::UnsupportedServer("Dumps need PostgreSQL 11 or later.".into()));
     }
     for statement in [
         "SELECT pg_catalog.set_config('search_path', '', false)",
+        "SET standard_conforming_strings = on",
         "SET extra_float_digits = 3",
         "SET DateStyle = ISO",
         "SET IntervalStyle = postgres",
@@ -184,12 +186,11 @@ pub(super) async fn dump(
     let writes_triggers = selection.writes_structure(DumpObjectKind::Triggers);
 
     output.push_str("--\n-- PostgreSQL database dump\n--\n\n");
-    output.push_str(&format!(
-        "-- Juiz dump of schema {schema_name} in database {} (server {server})\n-- Dumped at {dumped_at} UTC\n-- Not included:\n",
-        quoted_name(database)
-    ));
+    output.push_str(&comment_line(&format!("Juiz dump of schema {schema_name} in database {} (server {server})", quoted_name(database))));
+    output.push_str(&comment_line(&format!("Dumped at {dumped_at} UTC")));
+    output.push_str(&comment_line("Not included:"));
     for omission in &omissions {
-        output.push_str(&format!("--   {}\n", omission.to_string().replace(['\n', '\r'], " ")));
+        output.push_str(&comment_line(&format!("  {omission}")));
     }
     output.push_str("\n");
     output.push_str(SETTINGS);
@@ -252,7 +253,8 @@ pub(super) async fn dump(
         progress.set_object(&table.name);
         let names: Vec<&str> = columns.get(&table.oid).map(|columns| columns.iter().filter(|column| column.generated.is_empty()).map(|column| column.name.as_str()).collect()).unwrap_or_default();
         let list = if names.is_empty() { String::new() } else { format!(" ({})", names.join(", ")) };
-        output.push_str(&format!("\n--\n-- Data for {}\n--\n\nCOPY {}{list} FROM stdin;\n", table.name, table.name));
+        output.push_str(&heading(&format!("Data for {}", table.name)));
+        output.push_str(&format!("COPY {}{list} FROM stdin;\n", table.name));
         total_rows += copy_rows(connection, &format!("COPY {}{list} TO STDOUT", table.name), output, progress, cancel).await?;
         output.push_str("\\.\n");
     }
@@ -469,20 +471,7 @@ impl Catalog<'_> {
     }
 
     async fn tables(&self) -> Result<Vec<Table>, DumpError> {
-        let sql = format!(
-            "SELECT c.oid, format('%I.%I', n.nspname, c.relname), c.relkind, c.relpersistence = 'u', c.relispartition, \
-               (SELECT string_agg(i.inhparent::text, ',' ORDER BY i.inhseqno) FROM pg_inherits i WHERE i.inhrelid = c.oid), \
-               (SELECT string_agg(format('%I.%I', pn.nspname, pc.relname), ', ' ORDER BY i.inhseqno) FROM pg_inherits i \
-                  JOIN pg_class pc ON pc.oid = i.inhparent JOIN pg_namespace pn ON pn.oid = pc.relnamespace WHERE i.inhrelid = c.oid), \
-               CASE WHEN c.relispartition THEN pg_get_expr(c.relpartbound, c.oid) END, \
-               CASE WHEN c.relkind = 'p' THEN pg_get_partkeydef(c.oid) END, \
-               array_to_string(c.reloptions, ', '), c.relname \
-             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-             WHERE c.relnamespace = {} AND c.relkind IN ('r', 'p') AND {} \
-             ORDER BY c.relname",
-            self.namespace,
-            not_extension_member("pg_class", "c.oid")
-        );
+        let sql = tables_sql(self.namespace);
         Ok(self
             .query(&sql)
             .await?
@@ -841,9 +830,30 @@ impl Catalog<'_> {
     }
 }
 
+/// The query for the tables of the schema with the OID `namespace`. It also runs under the user's `search_path`, for
+/// listing what can be dumped, so it names the schema of every table, function and type.
+fn tables_sql(namespace: &str) -> String {
+    format!(
+        "SELECT c.oid, pg_catalog.format('%I.%I', n.nspname, c.relname), c.relkind, c.relpersistence = 'u', c.relispartition, \
+           (SELECT pg_catalog.string_agg(i.inhparent::pg_catalog.text, ',' ORDER BY i.inhseqno) FROM pg_catalog.pg_inherits i WHERE i.inhrelid = c.oid), \
+           (SELECT pg_catalog.string_agg(pg_catalog.format('%I.%I', pn.nspname, pc.relname), ', ' ORDER BY i.inhseqno) FROM pg_catalog.pg_inherits i \
+              JOIN pg_catalog.pg_class pc ON pc.oid = i.inhparent JOIN pg_catalog.pg_namespace pn ON pn.oid = pc.relnamespace WHERE i.inhrelid = c.oid), \
+           CASE WHEN c.relispartition THEN pg_catalog.pg_get_expr(c.relpartbound, c.oid) END, \
+           CASE WHEN c.relkind = 'p' THEN pg_catalog.pg_get_partkeydef(c.oid) END, \
+           pg_catalog.array_to_string(c.reloptions, ', '), c.relname \
+         FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE c.relnamespace = '{namespace}'::pg_catalog.oid AND c.relkind IN ('r', 'p') AND {} \
+         ORDER BY c.relname",
+        not_extension_member("pg_class", "c.oid")
+    )
+}
+
 /// A condition that the object with OID `oid` in catalog `catalog` was not created by an extension.
 fn not_extension_member(catalog: &str, oid: &str) -> String {
-    format!("NOT EXISTS (SELECT 1 FROM pg_depend x WHERE x.classid = '{catalog}'::regclass AND x.objid = {oid} AND x.deptype = 'e')")
+    format!(
+        "NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend x \
+           WHERE x.classid = 'pg_catalog.{catalog}'::pg_catalog.regclass::pg_catalog.oid AND x.objid = {oid} AND x.deptype = 'e')"
+    )
 }
 
 /// `definition` ending with a semicolon.
@@ -950,6 +960,19 @@ mod tests {
         assert_eq!(child, "CREATE TABLE app.orders (\n    extra text\n)\nINHERITS (app.base);");
         assert_eq!(table("p", false, None).alter(), "ALTER TABLE app.orders");
         assert_eq!(table("r", false, None).alter(), "ALTER TABLE ONLY app.orders");
+    }
+
+    #[test]
+    fn the_table_list_does_not_depend_on_the_search_path() {
+        let sql = tables_sql("2200");
+        for name in ["pg_class", "pg_namespace", "pg_inherits", "pg_depend", "pg_get_expr(", "pg_get_partkeydef(", "format(", "string_agg(", "array_to_string(", "regclass"] {
+            assert!(sql.contains(name), "{name}");
+            for (position, _) in sql.match_indices(name) {
+                assert!(sql[..position].ends_with("pg_catalog."), "{name} in {sql}");
+            }
+        }
+        assert_eq!(sql.matches("::").count(), sql.matches("::pg_catalog.").count(), "{sql}");
+        assert!(sql.contains("c.relnamespace = '2200'::pg_catalog.oid"));
     }
 
     #[test]

@@ -93,7 +93,7 @@ fn open_preview(workspace: Entity<Workspace>, object: SchemaObject, change: Tabl
         sql: statements.iter().map(|statement| format!("{statement};")).collect::<Vec<_>>().join("\n"),
         commit_title: "RUN".into(),
         profile: state.profile().clone(),
-        database: state.database_name(),
+        database: state.confirmation_name(),
         safe_mode: state.safe_mode(),
     };
     let running = workspace.clone();

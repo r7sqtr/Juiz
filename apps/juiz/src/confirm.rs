@@ -1,10 +1,11 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use juiz_core::DatabaseKind;
-use juiz_sql::diagnostics::unfiltered_write_keyword;
+use juiz_sql::diagnostics::{first_keyword, unfiltered_write_keyword};
 use juiz_store::ConnectionProfile;
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, InputState};
 use gpui_kit::component::{WindowExt as _, *};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -14,14 +15,13 @@ use crate::connections::appearance::{SMALL_TEXT, default_button, push_button, sh
 use crate::i18n::{tr, trf};
 use crate::theme::{CODE_FONT, palette};
 
-const SHOWN_STATEMENTS: usize = 20;
-const STATEMENT_LENGTH: usize = 2_000;
 /// The width of the SQL and the name field, and with the margins, of the alert.
 const ACCESSORY_WIDTH: f32 = 440.;
 const MARGIN: f32 = 20.;
 
-/// The state of an open confirmation: what must be typed, and where the answer goes.
+/// The state of an open confirmation: the SQL, what must be typed, and where the answer goes.
 struct Confirmation {
+    code: Option<Entity<EditorState>>,
     expected_name: Option<String>,
     name: Option<Entity<InputState>>,
     answer: Rc<RefCell<Option<oneshot::Sender<bool>>>>,
@@ -43,35 +43,67 @@ fn answer(slot: &Rc<RefCell<Option<oneshot::Sender<bool>>>>, value: bool) {
     }
 }
 
-/// The headline for statements that may write: an unfiltered UPDATE or DELETE first, then the count.
+/// The headline for statements that may write: an unfiltered UPDATE or DELETE first, then DROP and TRUNCATE, then
+/// the count.
 pub fn write_headline(statements: &[String], kind: DatabaseKind) -> SharedString {
     if let Some(keyword) = statements.iter().find_map(|statement| unfiltered_write_keyword(statement, kind)) {
         return trf("Run %@ without WHERE?", &[&keyword]);
     }
+    if let Some(keyword) = statements.iter().find_map(|statement| destructive_keyword(statement, kind)) {
+        return trf("Run %@?", &[&keyword]);
+    }
     if statements.len() == 1 { tr("Run this statement that may change data?") } else { trf("Run %lld statements that may change data?", &[&statements.len()]) }
 }
 
-/// The statements as the confirmation shows them: at most 20, each cut at 2,000 characters, ending with a semicolon.
+/// `"DROP"` or `"TRUNCATE"` when the statement begins with it.
+fn destructive_keyword(statement: &str, kind: DatabaseKind) -> Option<&'static str> {
+    let first = first_keyword(statement, kind)?;
+    ["DROP", "TRUNCATE"].into_iter().find(|keyword| *keyword == first)
+}
+
+/// What must be typed before writing to a production connection: the database, or the host when none is selected.
+pub fn name_to_type(database: &str, profile: &ConnectionProfile) -> String {
+    if database.is_empty() { profile.host.clone() } else { database.to_string() }
+}
+
+/// Every statement in full, each ending with a semicolon.
 pub fn shown_statements(statements: &[String]) -> String {
-    let mut text = statements
+    statements
         .iter()
-        .take(SHOWN_STATEMENTS)
         .map(|statement| {
-            let mut shown: String = statement.chars().take(STATEMENT_LENGTH).collect();
-            if statement.chars().count() > STATEMENT_LENGTH {
-                shown.push('…');
-            }
+            let mut shown = visible_characters(statement).into_owned();
             if !shown.ends_with(';') {
                 shown.push(';');
             }
             shown
         })
         .collect::<Vec<_>>()
-        .join("\n\n");
-    if statements.len() > SHOWN_STATEMENTS {
-        text.push_str(&format!("\n\n{}", trf("…and %lld more", &[&(statements.len() - SHOWN_STATEMENTS)])));
+        .join("\n\n")
+}
+
+/// `text` with the characters that can hide or reorder what is shown, such as bidirectional controls, written as
+/// `⟨U+202E⟩`. Line breaks and tabs stay.
+pub fn visible_characters(text: &str) -> Cow<'_, str> {
+    if !text.chars().any(is_deceptive) {
+        return Cow::Borrowed(text);
     }
-    text
+    let mut shown = String::with_capacity(text.len() + 16);
+    for character in text.chars() {
+        if is_deceptive(character) {
+            shown.push_str(&format!("⟨U+{:04X}⟩", character as u32));
+        } else {
+            shown.push(character);
+        }
+    }
+    Cow::Owned(shown)
+}
+
+fn is_deceptive(character: char) -> bool {
+    match character {
+        '\n' | '\t' => false,
+        '\u{00AD}' | '\u{061C}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}' => true,
+        other => other.is_control(),
+    }
 }
 
 /// Opens a confirmation in `window` and resolves to the user's answer. On production connections the action button
@@ -91,10 +123,11 @@ fn open(
     let (sender, receiver) = oneshot::channel();
     let slot = Rc::new(RefCell::new(Some(sender)));
     let opened = cx.update(|cx| window.update(cx, |_, window, cx| {
+        let code = code.map(|code| cx.new(|cx| EditorState::new(window, cx).language("sql").soft_wrap(true).line_number(false).default_value(code)));
         let name = expected_name.as_ref().map(|expected| cx.new(|cx| InputState::new(window, cx).placeholder(expected.clone())));
         let confirmation = cx.new(|cx| {
             let subscription = name.as_ref().map(|name| cx.subscribe(name, |_, _, _: &InputEvent, cx| cx.notify()));
-            Confirmation { expected_name: expected_name.clone(), name: name.clone(), answer: slot.clone(), _subscription: subscription }
+            Confirmation { code: code.clone(), expected_name: expected_name.clone(), name: name.clone(), answer: slot.clone(), _subscription: subscription }
         });
         let focused = name.clone();
         window.open_dialog(cx, move |dialog, _, cx| {
@@ -102,6 +135,7 @@ fn open(
             let state = confirmation.read(cx);
             let ready = state.is_name_typed(cx);
             let name = state.name.clone();
+            let code = state.code.clone();
             let run_slot = state.answer.clone();
             let cancel_slot = state.answer.clone();
             let close_slot = state.answer.clone();
@@ -138,17 +172,13 @@ fn open(
                                                 .id("confirm-sql")
                                                 .w_full()
                                                 .h(px(150.))
-                                                .overflow_y_scroll()
                                                 .px(px(11.))
                                                 .py(px(6.))
                                                 .border_1()
                                                 .border_color(colors.separator)
                                                 .bg(colors.content)
                                                 .text_left()
-                                                .font_family(CODE_FONT)
-                                                .text_size(SMALL_TEXT)
-                                                .line_height(px(16.))
-                                                .child(code),
+                                                .child(Editor::new(&code).appearance(false).bordered(false).readonly(true).xsmall().font_family(CODE_FONT).text_size(SMALL_TEXT).line_height(px(16.)).h_full()),
                                         )
                                     })
                                     .when_some(name.clone(), |accessory, name| accessory.child(Styled::h(sheet_field(&name, cx), px(24.)).font_family(CODE_FONT))),
@@ -189,15 +219,30 @@ fn open(
     })
 }
 
+/// Asks before something other than SQL changes a production server, after its database name is typed.
+pub fn confirm_production_action(headline: SharedString, detail: &str, action: SharedString, profile: &ConnectionProfile, database: &str, window: AnyWindowHandle, cx: &mut App) -> Task<bool> {
+    let details = format!("{detail} {}", production_request(profile, database));
+    open(window, headline, details, None, action, true, Some(name_to_type(database, profile)), cx)
+}
+
+/// The sentence that says what to type before writing to a production connection.
+fn production_request(profile: &ConnectionProfile, database: &str) -> SharedString {
+    if database.is_empty() {
+        trf("This is a production server and no database is selected. Type the host name %@ to continue.", &[&profile.host])
+    } else {
+        trf("This is a production database. Type the database name %@ to continue.", &[&database])
+    }
+}
+
 /// Asks before statements that may write run under "Confirm writes". Shows the SQL, and on production
 /// connections enables RUN only after the database name is typed.
 pub fn confirm_writes(statements: &[String], profile: &ConnectionProfile, database: &str, window: AnyWindowHandle, cx: &mut App) -> Task<bool> {
     let mut details = trf("Safe mode for %@ is “Confirm writes”. Check the SQL before it runs.", &[&profile.name]).to_string();
     if profile.is_production {
         details.push(' ');
-        details.push_str(&tr("This is a production database. Type the database name to continue."));
+        details.push_str(&production_request(profile, database));
     }
-    let expected = profile.is_production.then(|| database.to_string());
+    let expected = profile.is_production.then(|| name_to_type(database, profile));
     open(window, write_headline(statements, profile.kind), details, Some(shown_statements(statements)), "RUN".into(), profile.is_production, expected, cx)
 }
 
@@ -205,7 +250,9 @@ pub fn confirm_writes(statements: &[String], profile: &ConnectionProfile, databa
 mod tests {
     use juiz_core::DatabaseKind;
 
-    use super::{shown_statements, write_headline};
+    use juiz_store::ConnectionProfile;
+
+    use super::{name_to_type, shown_statements, visible_characters, write_headline};
 
     #[test]
     fn headlines_name_unfiltered_writes_first() {
@@ -215,12 +262,32 @@ mod tests {
     }
 
     #[test]
-    fn shows_at_most_twenty_statements_with_semicolons() {
-        let statements: Vec<String> = (0..22).map(|index| format!("DELETE FROM t WHERE id = {index}")).collect();
+    fn headlines_name_dropped_and_truncated_tables() {
+        let statements = ["INSERT INTO t VALUES (1)".to_string(), "-- note\nDROP TABLE t".to_string()];
+        assert_eq!(write_headline(&statements, DatabaseKind::MySql).to_string(), "Run DROP?");
+        assert_eq!(write_headline(&["truncate t".into()], DatabaseKind::PostgreSql).to_string(), "Run TRUNCATE?");
+    }
+
+    #[test]
+    fn shows_every_statement_in_full() {
+        let mut statements: Vec<String> = (0..50).map(|index| format!("INSERT INTO t VALUES ({index})")).collect();
+        statements.push(format!("INSERT INTO t VALUES ('{}end')", "x".repeat(10_000)));
         let text = shown_statements(&statements);
-        assert!(text.starts_with("DELETE FROM t WHERE id = 0;\n\n"));
-        assert!(text.contains("id = 19;"));
-        assert!(!text.contains("id = 20;"));
-        assert!(text.ends_with("…and 2 more"));
+        assert!(text.starts_with("INSERT INTO t VALUES (0);\n\n"));
+        assert!(text.contains("VALUES (49);"));
+        assert!(text.ends_with("xend');"));
+    }
+
+    #[test]
+    fn writes_out_characters_that_hide_or_reorder_text() {
+        assert_eq!(visible_characters("SELECT 'a\u{202E}b\u{0007}'\r"), "SELECT 'a⟨U+202E⟩b⟨U+0007⟩'⟨U+000D⟩");
+        assert_eq!(visible_characters("SELECT '日本語'\n\t"), "SELECT '日本語'\n\t");
+    }
+
+    #[test]
+    fn production_asks_for_the_host_when_no_database_is_selected() {
+        let profile = ConnectionProfile::new("p", DatabaseKind::MySql, "db.example", "app");
+        assert_eq!(name_to_type("shop", &profile), "shop");
+        assert_eq!(name_to_type("", &profile), "db.example");
     }
 }

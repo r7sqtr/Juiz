@@ -5,7 +5,7 @@ use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::files::{sorted_json, uuid_string, write_private_file};
+use crate::files::{create_private_directory, sorted_json, uuid_string, write_private_file};
 use crate::{StoreError, application_support_directory};
 
 /// How the user arranged a table's columns in the grid.
@@ -87,8 +87,23 @@ impl ColumnLayoutStore {
         }
         let data = sorted_json(layouts, false)?;
         if let Some(parent) = self.file_path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
+            create_private_directory(parent)?;
         }
+        write_private_file(&self.file_path, &data)?;
+        Ok(())
+    }
+
+    /// Forgets everything saved for a connection.
+    pub fn forget_connection(&self, profile_id: Uuid) -> Result<(), StoreError> {
+        let mut cache = self.lock();
+        let layouts = Self::loaded(&mut cache, &self.file_path);
+        let prefix = format!("{}\u{1F}", uuid_string(profile_id));
+        let count = layouts.len();
+        layouts.retain(|key, _| !key.starts_with(&prefix));
+        if layouts.len() == count {
+            return Ok(());
+        }
+        let data = sorted_json(layouts, false)?;
         write_private_file(&self.file_path, &data)?;
         Ok(())
     }

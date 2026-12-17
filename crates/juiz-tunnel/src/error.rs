@@ -10,6 +10,8 @@ pub enum SshTunnelError {
     HostKeyChanged { host: String, details: String },
     AuthenticationFailed { details: String },
     LocalPortUnavailable,
+    /// The local port is in use, but not by a process of the tunnel as far as Juiz can tell. Nothing was sent to it.
+    ListenerNotOwned { port: u16 },
     TimedOut,
     Exited { status: i32, details: String },
     HostKeyProbeFailed { details: String },
@@ -54,6 +56,10 @@ impl fmt::Display for SshTunnelError {
                 "SSH authentication failed. Check that the key is loaded in ssh-agent or set in ~/.ssh/config.\n{details}"
             ),
             Self::LocalPortUnavailable => formatter.write_str("Could not open a local port for the SSH tunnel."),
+            Self::ListenerNotOwned { port } => write!(
+                formatter,
+                "Could not confirm that local port {port} belongs to the tunnel. Another program may have taken it, so no password was sent. Try connecting again."
+            ),
             Self::TimedOut => formatter.write_str("Timed out waiting for the SSH tunnel."),
             Self::Exited { status, details } => write!(formatter, "ssh exited with status {status}.\n{details}"),
             Self::HostKeyProbeFailed { details } => {

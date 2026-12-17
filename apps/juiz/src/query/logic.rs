@@ -7,10 +7,12 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use juiz_core::change_set::{ChangeSet, EditedValue};
-use juiz_core::{CellValue, DatabaseKind, ErrorKind, natural_compare};
+use juiz_core::{CellValue, DatabaseKind, ErrorKind, SqlDialect, natural_compare};
 use juiz_session::StatementResult;
 use juiz_sql::SqlStatement;
-use juiz_sql::classifier::is_read_only;
+use juiz_sql::classifier::is_read_only_in;
+use juiz_sql::diagnostics::first_keyword;
+use juiz_sql::secrets::redacted;
 use juiz_store::QueryHistoryEntry;
 use gpui_kit::SharedString;
 
@@ -225,13 +227,42 @@ pub fn current_statements(has_selection: bool, selection: Vec<SqlStatement>, at_
 }
 
 /// The statements that may write, by their position in the run.
-pub fn writing_statements(statements: &[SqlStatement], kind: DatabaseKind) -> Vec<(usize, &SqlStatement)> {
-    statements.iter().enumerate().filter(|(_, statement)| !is_read_only(&statement.text, kind)).collect()
+pub fn writing_statements<'a>(statements: &'a [SqlStatement], dialect: &SqlDialect) -> Vec<(usize, &'a SqlStatement)> {
+    statements.iter().enumerate().filter(|(_, statement)| !is_read_only_in(&statement.text, dialect)).collect()
+}
+
+/// The database the last write in `statements` runs in: the one a `USE` before it selects, otherwise `selected`.
+pub fn written_database(statements: &[SqlStatement], dialect: &SqlDialect, selected: String) -> String {
+    let mut current = selected.clone();
+    let mut written = selected;
+    for statement in statements {
+        if let Some(name) = used_database(&statement.text, dialect.kind) {
+            current = name;
+        } else if !is_read_only_in(&statement.text, dialect) {
+            written = current.clone();
+        }
+    }
+    written
+}
+
+/// The name in a MySQL `USE` statement.
+fn used_database(sql: &str, kind: DatabaseKind) -> Option<String> {
+    if kind != DatabaseKind::MySql || first_keyword(sql, kind).as_deref() != Some("USE") {
+        return None;
+    }
+    let upper = sql.to_ascii_uppercase();
+    let start = upper.rmatch_indices("USE").map(|(index, word)| index + word.len()).find(|end| sql[*end..].starts_with(|next: char| next.is_whitespace() || next == '`'))?;
+    let name = sql[start..].trim().trim_end_matches(';').trim();
+    let name = match name.strip_prefix('`').and_then(|inner| inner.strip_suffix('`')) {
+        Some(inner) => inner.replace("``", "`"),
+        None => name.to_string(),
+    };
+    (!name.is_empty()).then_some(name)
 }
 
 /// One history entry per statement that produced results: whether all of them succeeded, how long they took
-/// together, and the database or schema chosen in the sidebar.
-pub fn history_entries(statements: &[SqlStatement], results: &[StatementResult], namespace: Option<&str>) -> Vec<QueryHistoryEntry> {
+/// together, and the database or schema chosen in the sidebar. Passwords in the SQL are left out.
+pub fn history_entries(statements: &[SqlStatement], results: &[StatementResult], namespace: Option<&str>, kind: DatabaseKind) -> Vec<QueryHistoryEntry> {
     statements
         .iter()
         .enumerate()
@@ -241,7 +272,7 @@ pub fn history_entries(statements: &[SqlStatement], results: &[StatementResult],
                 return None;
             }
             let duration: Duration = outcomes.iter().map(|result| result.duration).sum();
-            let mut entry = QueryHistoryEntry::new(statement.text.clone(), outcomes.iter().all(|result| result.error.is_none()));
+            let mut entry = QueryHistoryEntry::new(redacted(&statement.text, kind), outcomes.iter().all(|result| result.error.is_none()));
             entry.duration_milliseconds = Some(duration.as_millis().min(i64::MAX as u128) as i64);
             entry.namespace = namespace.map(str::to_string);
             Some(entry)
@@ -379,22 +410,6 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year, month, day)
 }
 
-/// The offset of the local time zone from UTC in seconds, parsed from `date +%z` output such as "+0900".
-pub fn parse_utc_offset(text: &str) -> Option<i64> {
-    let text = text.trim();
-    let (sign, digits) = match text.as_bytes().first()? {
-        b'+' => (1, &text[1..]),
-        b'-' => (-1, &text[1..]),
-        _ => return None,
-    };
-    if digits.len() != 4 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    let hours: i64 = digits[..2].parse().ok()?;
-    let minutes: i64 = digits[2..].parse().ok()?;
-    Some(sign * (hours * 3_600 + minutes * 60))
-}
-
 /// The tabs selected together after `clicked` is ⌘-clicked while `shown` is shown: `selection`, or the shown tab
 /// alone while it is empty, with `clicked` added or taken out. The shown tab stays selected. Empty when the shown tab
 /// is all that is left.
@@ -448,7 +463,7 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     use juiz_core::change_set::{ChangeSet, EditedValue};
-    use juiz_core::{CellValue, DatabaseError, DatabaseKind, ErrorKind, ResultColumn, StatementSummary, TableReference};
+    use juiz_core::{CellValue, DatabaseError, DatabaseKind, ErrorKind, ResultColumn, SqlDialect, StatementSummary, TableReference};
     use juiz_session::StatementResult;
     use juiz_sql::SqlStatement;
     use juiz_store::QueryHistoryEntry;
@@ -456,7 +471,7 @@ mod tests {
     use super::{
         adjacent_index, apply_committed, clamp_page, clamp_to_text, close_needs_confirmation, current_statements, date_text, duration_text,
         error_selection, file_title, filter_history, footer_text, history_entries, history_insertion, index_after_close, next_tab_title, page_count,
-        page_range, page_range_text, parse_utc_offset, preferred_result, renamed_title, restored_tab_title, result_title, run_notification, side_by_side_tabs,
+        page_range, page_range_text, preferred_result, renamed_title, restored_tab_title, result_title, run_notification, side_by_side_tabs, written_database,
         sorted_order, split_footer, statistics_text, stepped_selection, summary_text, toggle_tab_selection, writing_statements,
     };
 
@@ -603,7 +618,7 @@ mod tests {
         assert_eq!(current_statements(false, selected, Some(statement("SELECT 3", 20))), vec![statement("SELECT 3", 20)]);
         assert!(current_statements(false, Vec::new(), None).is_empty());
         let script = vec![statement("SELECT 1", 0), statement("DELETE FROM t", 10)];
-        let writes = writing_statements(&script, DatabaseKind::MySql);
+        let writes = writing_statements(&script, &SqlDialect::new(DatabaseKind::MySql, true));
         assert_eq!(writes.len(), 1);
         assert_eq!(writes[0].0, 1);
     }
@@ -613,7 +628,7 @@ mod tests {
         let statements = vec![statement("SELECT 1", 0), statement("CALL two()", 10), statement("SELECT 3", 22)];
         let mut first = rows_result(1, 0, 1);
         first.duration = Duration::from_millis(12);
-        let entries = history_entries(&statements, &[first, rows_result(2, 1, 1), failed(3, 1, ErrorKind::Server)], Some("shop"));
+        let entries = history_entries(&statements, &[first, rows_result(2, 1, 1), failed(3, 1, ErrorKind::Server)], Some("shop"), DatabaseKind::MySql);
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].sql, "SELECT 1");
         assert!(entries[0].succeeded);
@@ -621,6 +636,27 @@ mod tests {
         assert_eq!(entries[0].namespace.as_deref(), Some("shop"));
         assert!(!entries[1].succeeded);
         assert_eq!(entries[1].duration_milliseconds, Some(10));
+    }
+
+    #[test]
+    fn history_leaves_passwords_out() {
+        let statements = vec![statement("CREATE USER u IDENTIFIED BY 'dummy'", 0)];
+        let entries = history_entries(&statements, &[rows_result(1, 0, 1)], None, DatabaseKind::MySql);
+        assert_eq!(entries[0].sql, "CREATE USER u IDENTIFIED BY '***'");
+    }
+
+    #[test]
+    fn writes_are_confirmed_for_the_database_they_run_in() {
+        let database = |sql: &[&str]| {
+            let statements: Vec<SqlStatement> = sql.iter().map(|sql| statement(sql, 0)).collect();
+            written_database(&statements, &SqlDialect::new(DatabaseKind::MySql, true), "shop".into())
+        };
+        assert_eq!(database(&["INSERT INTO t VALUES (1)"]), "shop");
+        assert_eq!(database(&["USE `my``db`", "INSERT INTO t VALUES (1)"]), "my`db");
+        assert_eq!(database(&["-- use other\nuse\nlive;", "INSERT INTO t VALUES (1)", "USE later"]), "live");
+        assert_eq!(database(&["SELECT 1", "USE later"]), "shop");
+        let statements = vec![statement("INSERT INTO t VALUES (1)", 0)];
+        assert_eq!(written_database(&statements, &SqlDialect::new(DatabaseKind::PostgreSql, false), "app".into()), "app");
     }
 
     #[test]
@@ -688,9 +724,6 @@ mod tests {
         assert_eq!(date_text(date, 0), "2026-11-18 11:06:40");
         assert_eq!(date_text(date, 9 * 3_600), "2026-11-18 20:06:40");
         assert_eq!(date_text(UNIX_EPOCH, -3_600), "1969-12-31 23:00:00");
-        assert_eq!(parse_utc_offset("+0900\n"), Some(32_400));
-        assert_eq!(parse_utc_offset("-0330"), Some(-12_600));
-        assert_eq!(parse_utc_offset("JST"), None);
     }
 
     #[test]

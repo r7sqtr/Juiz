@@ -555,6 +555,53 @@ async fn restores_files_written_by_pg_dump() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restores_tables_whose_names_hold_line_breaks() {
+    if !common::enabled() {
+        return;
+    }
+    let _serial = common::serial().await;
+    let directory = TemporaryDirectory::new();
+    let odd = "itest_lines\nTHIS IS NOT SQL;\r\nNOR THIS;\r-- x";
+    for server in common::targets() {
+        let name = server.name;
+        let connection = server.connect().await;
+        let dialect = connection.dialect();
+        let (schema, quoted) = if server.is_mysql() {
+            (None, dialect.quote_identifier(odd))
+        } else {
+            run(&connection, "DROP SCHEMA IF EXISTS itest_lines CASCADE").await;
+            run(&connection, "CREATE SCHEMA itest_lines").await;
+            (Some("itest_lines"), format!("itest_lines.{}", dialect.quote_identifier(odd)))
+        };
+        run(&connection, &format!("DROP TABLE IF EXISTS {quoted}")).await;
+        run(&connection, &format!("CREATE TABLE {quoted} (id INT)")).await;
+        run(&connection, &format!("INSERT INTO {quoted} VALUES (1), (2)")).await;
+        let selection = DumpSelection { table_structure: TableSet::Only(HashSet::from([odd.to_string()])), ..DumpSelection::structure_only() };
+        let selection = DumpSelection { table_data: selection.table_structure.clone(), object_structure: HashSet::new(), ..selection };
+        let file = directory.file(&format!("{}.sql", uuid::Uuid::new_v4()));
+
+        let source = server.connect().await;
+        let report = dump_to(&source, &target(server.configuration.kind, "juiz_test", schema), &selection, &file).await;
+        source.close().await.unwrap();
+        assert_eq!((report.tables, report.rows), (1, 2), "{name}");
+
+        run(&connection, &format!("DROP TABLE {quoted}")).await;
+        let restoring = server.connect().await;
+        let restored = restore_from(&restoring, "juiz_test", &file).await;
+        restoring.close().await.unwrap();
+        let count = connection.query_rows(&format!("SELECT count(*) FROM {quoted}")).await;
+
+        run(&connection, &format!("DROP TABLE IF EXISTS {quoted}")).await;
+        if !server.is_mysql() {
+            run(&connection, "DROP SCHEMA IF EXISTS itest_lines CASCADE").await;
+        }
+        connection.close().await.unwrap();
+        restored.unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(count.unwrap(), vec![vec![text("2")]], "{name}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reports_the_failing_line() {
     if !common::enabled() {
         return;

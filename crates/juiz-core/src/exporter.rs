@@ -1,5 +1,7 @@
+use std::borrow::Cow;
+
 use crate::json_document::{JsonNode, quoted};
-use crate::result_tools::{delimited_line, trim_horizontal_whitespace};
+use crate::result_tools::{delimited_line, formula_safe, trim_horizontal_whitespace};
 use crate::{CellValue, ResultColumn, SqlDialect, TableReference};
 
 /// The file formats a result can be exported to.
@@ -56,6 +58,9 @@ pub struct ExportOptions {
     pub null_text: String,
     /// CSV: start with a UTF-8 byte order mark so Excel reads non-ASCII text correctly.
     pub byte_order_mark: bool,
+    /// CSV and TSV: put a `'` in front of names and values a spreadsheet would run as a formula, as [`formula_safe`]
+    /// does. Off by default, since it changes the text.
+    pub escape_formulas: bool,
     /// SQL: the table the INSERT statements write to.
     pub insert_table: TableReference,
     /// SQL: rows per INSERT statement.
@@ -70,6 +75,7 @@ impl ExportOptions {
             include_header: true,
             null_text: String::new(),
             byte_order_mark: false,
+            escape_formulas: false,
             insert_table: TableReference::new(None, "exported_rows"),
             rows_per_insert: 100,
         }
@@ -166,7 +172,7 @@ impl ResultExporter {
                 if !self.options.include_header {
                     return bom.to_string();
                 }
-                let names: Vec<&str> = self.columns.iter().map(|column| column.name.as_str()).collect();
+                let names: Vec<Cow<'_, str>> = self.columns.iter().map(|column| self.spreadsheet_text(&column.name)).collect();
                 format!("{bom}{}\n", delimited_line(&names, self.delimiter()))
             }
             ExportFormat::Json => "[".to_string(),
@@ -222,7 +228,18 @@ impl ResultExporter {
     }
 
     fn delimited_field(&self, value: &CellValue) -> String {
-        if value.is_null() { self.options.null_text.clone() } else { value.display_string() }
+        if value.is_null() {
+            return self.options.null_text.clone();
+        }
+        let text = value.display_string();
+        match self.spreadsheet_text(&text) {
+            Cow::Owned(escaped) => escaped,
+            Cow::Borrowed(_) => text,
+        }
+    }
+
+    fn spreadsheet_text<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        if self.options.escape_formulas { formula_safe(text) } else { Cow::Borrowed(text) }
     }
 
     fn flush_insert(&mut self) -> String {
@@ -347,6 +364,22 @@ mod tests {
         options.null_text = "NULL".into();
 
         assert_eq!(export(options, None, 2), "1\t\"Smith, \"\"J\"\"\"\tt\t\"{\"\"b\"\": 1, \"\"a\"\": [true]}\"\n2\tNULL\tf\tNULL\n");
+    }
+
+    #[test]
+    fn escapes_formulas_only_when_asked() {
+        let columns = vec![ResultColumn::new("=x", "TEXT"), ResultColumn::new("n", "INT")];
+        let text = |value: &str| CellValue::Text(value.into());
+        let rows = [vec![text("=HYPERLINK(\"u\",\"a\")"), text("-5")], vec![text("\t@a"), CellValue::Null]];
+        let write = |format: ExportFormat, escape_formulas: bool| {
+            let options = ExportOptions { escape_formulas, null_text: "-".into(), ..ExportOptions::new(format) };
+            let mut exporter = ResultExporter::new(columns.clone(), options, mysql());
+            exporter.begin() + &exporter.write(&rows)
+        };
+
+        assert_eq!(write(ExportFormat::Csv, true), "'=x,n\n\"'=HYPERLINK(\"\"u\"\",\"\"a\"\")\",-5\n'\t@a,-\n");
+        assert_eq!(write(ExportFormat::Tsv, true), "'=x\tn\n\"'=HYPERLINK(\"\"u\"\",\"\"a\"\")\"\t-5\n\"'\t@a\"\t-\n");
+        assert_eq!(write(ExportFormat::Csv, false), "=x,n\n\"=HYPERLINK(\"\"u\"\",\"\"a\"\")\",-5\n\t@a,-\n");
     }
 
     #[test]

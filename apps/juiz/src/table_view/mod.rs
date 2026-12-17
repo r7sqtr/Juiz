@@ -482,7 +482,7 @@ impl TableView {
             sql: workspace.change_preview_sql(),
             commit_title: tr("Commit"),
             profile: workspace.profile().clone(),
-            database: workspace.database_name(),
+            database: workspace.confirmation_name(),
             safe_mode: workspace.safe_mode(),
         };
         let committing = self.workspace.clone();

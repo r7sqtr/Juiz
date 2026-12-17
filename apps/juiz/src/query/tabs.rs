@@ -300,6 +300,9 @@ impl QueryTabs {
             })
             .collect();
         let document = QueryTabsDocument::new(tabs, Some(self.selected));
+        if crate::connections::is_deleted(self.profile_id, cx) {
+            return;
+        }
         if let Err(error) = AppState::get(cx).tabs.save(&document, self.profile_id) {
             let message = trf("Could not save the query tabs: %@", &[&error]).to_string();
             self.workspace.update(cx, |workspace, cx| workspace.set_error(Some(message), cx));

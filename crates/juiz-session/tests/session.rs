@@ -260,7 +260,11 @@ async fn reports_health_of_a_tunnelled_session() {
     );
     sleeping.await.unwrap().unwrap();
 
+    let extra = session.open_connection(Some(common::password()), None).await.unwrap();
+
     session.close().await;
     assert!(!session.is_tunnel_running());
+    assert_eq!(session.open_connection(Some(common::password()), None).await.unwrap_err().message, "The SSH or AWS tunnel stopped.");
+    assert_eq!(extra.cancel_current_query().await.unwrap_err().message, "The SSH or AWS tunnel stopped.");
     assert_eq!(session.check_health(Duration::from_secs(5)).await, SessionHealth::Lost("The SSH or AWS tunnel stopped.".into()));
 }

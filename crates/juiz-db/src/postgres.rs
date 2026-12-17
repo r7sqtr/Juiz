@@ -19,7 +19,7 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 use crate::session::{self, EventSink, ROW_BATCH, Session};
-use crate::{Canceller as AnyCanceller, Connection, postgres_types, tls};
+use crate::{Canceller as AnyCanceller, Connection, RouteCheck, postgres_types, tls};
 
 /// SQLSTATE `query_canceled`.
 const QUERY_CANCELED: &str = "57014";
@@ -32,13 +32,18 @@ trait Transport: AsyncRead + AsyncWrite + Unpin + Send {}
 
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Transport for T {}
 
-pub(crate) async fn connect(configuration: &ConnectionConfiguration) -> Result<Connection, DatabaseError> {
+pub(crate) async fn connect(
+    configuration: &ConnectionConfiguration,
+    route: Option<RouteCheck>,
+) -> Result<Connection, DatabaseError> {
+    session::ensure_route(route.as_ref())?;
     let (wire, startup) = with_timeout(configuration.connect_timeout, open(configuration)).await?;
     let server_version = startup.parameters.get("server_version").cloned().unwrap_or_default();
     let standard_conforming_strings = startup.parameters.get("standard_conforming_strings").map(String::as_str) != Some("off");
     let dialect = SqlDialect::new(DatabaseKind::PostgreSql, !standard_conforming_strings);
     let jobs = session::spawn(PostgresSession { wire: Some(wire) }, DatabaseKind::PostgreSql);
-    let canceller = Canceller { configuration: configuration.clone(), process_id: startup.process_id, secret_key: startup.secret_key };
+    let canceller =
+        Canceller { configuration: configuration.clone(), process_id: startup.process_id, secret_key: startup.secret_key, route };
     Ok(Connection::assemble(DatabaseKind::PostgreSql, server_version, dialect, false, jobs, AnyCanceller::Postgres(canceller)))
 }
 
@@ -62,7 +67,7 @@ struct Startup {
 
 /// Connects, negotiates TLS, and signs in, returning once the server is ready for the first statement.
 async fn open(configuration: &ConnectionConfiguration) -> Result<(Wire, Startup), DatabaseError> {
-    let mut wire = Wire::new(transport(configuration).await?);
+    let mut wire = dial(configuration).await?;
     let mut parameters = vec![("user", configuration.username.as_str()), ("client_encoding", "UTF8"), ("application_name", "Juiz")];
     if let Some(database) = configuration.database.as_deref().filter(|database| !database.is_empty()) {
         parameters.push(("database", database));
@@ -92,7 +97,7 @@ async fn open(configuration: &ConnectionConfiguration) -> Result<(Wire, Startup)
 }
 
 /// Opens the TCP connection and, unless TLS is disabled, upgrades it after the server agrees to TLS.
-async fn transport(configuration: &ConnectionConfiguration) -> Result<Box<dyn Transport>, DatabaseError> {
+async fn dial(configuration: &ConnectionConfiguration) -> Result<Wire, DatabaseError> {
     let mut tcp = TcpStream::connect((configuration.host.as_str(), configuration.port)).await.map_err(|error| {
         DatabaseError::new(
             ErrorKind::ConnectionFailed,
@@ -101,7 +106,8 @@ async fn transport(configuration: &ConnectionConfiguration) -> Result<Box<dyn Tr
     })?;
     let _ = tcp.set_nodelay(true);
     if configuration.tls_mode == TlsMode::Disabled {
-        return Ok(Box::new(tcp));
+        let stays_local = tcp.peer_addr().is_ok_and(|peer| peer.ip().to_canonical().is_loopback());
+        return Ok(Wire::new(Box::new(tcp), !stays_local));
     }
     let mut request = BytesMut::new();
     frontend::ssl_request(&mut request);
@@ -111,9 +117,17 @@ async fn transport(configuration: &ConnectionConfiguration) -> Result<Box<dyn Tr
     if answer[0] != b'S' {
         return Err(DatabaseError::new(ErrorKind::InsecureConnection, "TLS was required, but the server does not support it."));
     }
-    let connector = tls::connector(configuration.tls_mode)?;
+    let connector = tls::connector(configuration).await?;
     let stream = connector.connect(tls::server_name(configuration)?, tcp).await.map_err(|error| tls::tls_error(&error))?;
-    Ok(Box::new(stream))
+    Ok(Wire::new(Box::new(stream), false))
+}
+
+/// How far a SCRAM sign-in has come. Once it has started, only its successful end may complete the sign-in: the
+/// exchange is what proves that the server knows the password, and a server that skips it may be an impostor.
+enum Scram {
+    NotStarted,
+    Exchanging(ScramSha256),
+    Verified,
 }
 
 async fn authenticate(wire: &mut Wire, configuration: &ConnectionConfiguration) -> Result<(), DatabaseError> {
@@ -122,11 +136,23 @@ async fn authenticate(wire: &mut Wire, configuration: &ConnectionConfiguration) 
             DatabaseError::new(ErrorKind::ConnectionFailed, "The server asked for a password, but none was given.")
         })
     };
-    let mut scram: Option<ScramSha256> = None;
+    let mut scram = Scram::NotStarted;
     loop {
         match wire.receive().await? {
-            Message::AuthenticationOk => return Ok(()),
+            Message::AuthenticationOk if !matches!(scram, Scram::Exchanging(_)) => return Ok(()),
+            Message::AuthenticationOk => return Err(unproven_server()),
+            Message::AuthenticationCleartextPassword | Message::AuthenticationMd5Password(_) | Message::AuthenticationSasl(_)
+                if !matches!(scram, Scram::NotStarted) =>
+            {
+                return Err(unproven_server());
+            }
             Message::AuthenticationCleartextPassword => {
+                if wire.exposed {
+                    return Err(DatabaseError::new(
+                        ErrorKind::InsecureConnection,
+                        "The server asked for the password in plain text over an unencrypted connection, so it was not sent. Turn on TLS for this connection.",
+                    ));
+                }
                 frontend::password_message(password()?.as_bytes(), &mut wire.write).map_err(encode_error)?;
                 wire.flush().await?;
             }
@@ -143,16 +169,22 @@ async fn authenticate(wire: &mut Wire, configuration: &ConnectionConfiguration) 
                 let exchange = ScramSha256::new(password()?.as_bytes(), ChannelBinding::unsupported());
                 frontend::sasl_initial_response(sasl::SCRAM_SHA_256, exchange.message(), &mut wire.write).map_err(encode_error)?;
                 wire.flush().await?;
-                scram = Some(exchange);
+                scram = Scram::Exchanging(exchange);
             }
             Message::AuthenticationSaslContinue(body) => {
-                let exchange = scram.as_mut().ok_or_else(unexpected_message)?;
+                let Scram::Exchanging(exchange) = &mut scram else {
+                    return Err(unexpected_message());
+                };
                 exchange.update(body.data()).map_err(authentication_error)?;
                 frontend::sasl_response(exchange.message(), &mut wire.write).map_err(encode_error)?;
                 wire.flush().await?;
             }
             Message::AuthenticationSaslFinal(body) => {
-                scram.as_mut().ok_or_else(unexpected_message)?.finish(body.data()).map_err(authentication_error)?;
+                let Scram::Exchanging(exchange) = &mut scram else {
+                    return Err(unexpected_message());
+                };
+                exchange.finish(body.data()).map_err(authentication_error)?;
+                scram = Scram::Verified;
             }
             Message::NoticeResponse(_) => {}
             Message::ErrorResponse(body) => return Err(server_error(body.fields())),
@@ -171,12 +203,14 @@ pub(crate) struct Canceller {
     configuration: ConnectionConfiguration,
     process_id: i32,
     secret_key: i32,
+    route: Option<RouteCheck>,
 }
 
 impl Canceller {
     pub(crate) async fn cancel(&self) -> Result<(), DatabaseError> {
+        session::ensure_route(self.route.as_ref())?;
         with_timeout(self.configuration.connect_timeout, async {
-            let mut stream = transport(&self.configuration).await?;
+            let mut stream = dial(&self.configuration).await?.stream;
             let mut request = BytesMut::new();
             frontend::cancel_request(self.process_id, self.secret_key, &mut request);
             stream.write_all(&request).await.map_err(io_error)?;
@@ -195,11 +229,13 @@ struct Wire {
     read: BytesMut,
     write: BytesMut,
     broken: bool,
+    /// Whether the traffic leaves this computer unencrypted.
+    exposed: bool,
 }
 
 impl Wire {
-    fn new(stream: Box<dyn Transport>) -> Self {
-        Self { stream, read: BytesMut::with_capacity(16 * 1024), write: BytesMut::with_capacity(1024), broken: false }
+    fn new(stream: Box<dyn Transport>, exposed: bool) -> Self {
+        Self { stream, read: BytesMut::with_capacity(16 * 1024), write: BytesMut::with_capacity(1024), broken: false, exposed }
     }
 
     async fn flush(&mut self) -> Result<(), DatabaseError> {
@@ -585,13 +621,127 @@ fn unsupported_authentication() -> DatabaseError {
     DatabaseError::new(ErrorKind::ConnectionFailed, "The server asked for an authentication method Juiz does not support.")
 }
 
+fn unproven_server() -> DatabaseError {
+    DatabaseError::new(
+        ErrorKind::InsecureConnection,
+        "The server did not prove that it knows the password, so Juiz stopped signing in. Another server may be answering in its place.",
+    )
+}
+
 fn authentication_error(error: std::io::Error) -> DatabaseError {
     DatabaseError::new(ErrorKind::ConnectionFailed, format!("Password authentication failed: {error}"))
 }
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::DuplexStream;
+
     use super::*;
+
+    const OK: i32 = 0;
+    const CLEARTEXT: i32 = 3;
+    const MD5: i32 = 5;
+    const SASL: i32 = 10;
+    const SASL_CONTINUE: i32 = 11;
+
+    fn authentication_request(code: i32, data: &[u8]) -> Vec<u8> {
+        let mut message = vec![b'R'];
+        message.extend_from_slice(&i32::try_from(8 + data.len()).unwrap().to_be_bytes());
+        message.extend_from_slice(&code.to_be_bytes());
+        message.extend_from_slice(data);
+        message
+    }
+
+    fn sasl_request() -> Vec<u8> {
+        authentication_request(SASL, b"SCRAM-SHA-256\0\0")
+    }
+
+    fn configuration() -> ConnectionConfiguration {
+        let mut configuration = ConnectionConfiguration::new(DatabaseKind::PostgreSql, "db", "u");
+        configuration.password = Some("secret".into());
+        configuration
+    }
+
+    fn client(exposed: bool) -> (Wire, DuplexStream) {
+        let (client, server) = tokio::io::duplex(4096);
+        (Wire::new(Box::new(client), exposed), server)
+    }
+
+    /// Signs in to a server that sends `messages` whatever the client answers. Returns the outcome and what the
+    /// client sent.
+    async fn sign_in(exposed: bool, messages: &[Vec<u8>]) -> (Result<(), DatabaseError>, Vec<u8>) {
+        let (mut wire, mut server) = client(exposed);
+        server.write_all(&messages.concat()).await.unwrap();
+        let outcome = authenticate(&mut wire, &configuration()).await;
+        drop(wire);
+        let mut sent = Vec::new();
+        server.read_to_end(&mut sent).await.unwrap();
+        (outcome, sent)
+    }
+
+    #[tokio::test]
+    async fn accepts_servers_that_need_no_password() {
+        let (outcome, sent) = sign_in(true, &[authentication_request(OK, b"")]).await;
+
+        assert_eq!(outcome, Ok(()));
+        assert!(sent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn refuses_to_skip_the_server_proof_of_a_scram_sign_in() {
+        for shortcut in [
+            authentication_request(OK, b""),
+            authentication_request(CLEARTEXT, b""),
+            authentication_request(MD5, &[1, 2, 3, 4]),
+            sasl_request(),
+        ] {
+            let (outcome, sent) = sign_in(false, &[sasl_request(), shortcut.clone()]).await;
+
+            assert_eq!(outcome.unwrap_err(), unproven_server(), "{shortcut:?}");
+            assert!(!sent.windows(6).any(|window| window == b"secret"));
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_a_scram_sign_in_that_ends_before_the_server_signature() {
+        let (mut wire, mut server) = client(false);
+        let impostor = tokio::spawn(async move {
+            server.write_all(&sasl_request()).await.unwrap();
+            let mut buffer = vec![0; 1024];
+            let count = server.read(&mut buffer).await.unwrap();
+            let request = String::from_utf8_lossy(&buffer[..count]).into_owned();
+            let nonce = request.rsplit("r=").next().unwrap().to_owned();
+            let challenge = format!("r={nonce}server,s=c2FsdHNhbHQ=,i=4096");
+            server.write_all(&authentication_request(SASL_CONTINUE, challenge.as_bytes())).await.unwrap();
+            let answered = server.read(&mut buffer).await.unwrap();
+            server.write_all(&authentication_request(OK, b"")).await.unwrap();
+            answered
+        });
+
+        assert_eq!(authenticate(&mut wire, &configuration()).await, Err(unproven_server()));
+        assert!(impostor.await.unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn sends_a_cleartext_password_only_over_protected_connections() {
+        let messages = [authentication_request(CLEARTEXT, b""), authentication_request(OK, b"")];
+
+        let (outcome, sent) = sign_in(true, &messages).await;
+        assert_eq!(outcome.unwrap_err().kind, ErrorKind::InsecureConnection);
+        assert!(sent.is_empty());
+
+        let (outcome, sent) = sign_in(false, &messages).await;
+        assert_eq!(outcome, Ok(()));
+        assert!(sent.windows(6).any(|window| window == b"secret"));
+    }
+
+    #[tokio::test]
+    async fn cancelling_fails_once_the_tunnel_is_gone() {
+        let route: RouteCheck = std::sync::Arc::new(|| false);
+        let canceller = Canceller { configuration: configuration(), process_id: 1, secret_key: 2, route: Some(route) };
+
+        assert_eq!(canceller.cancel().await.unwrap_err().message, "The SSH or AWS tunnel stopped.");
+    }
 
     #[test]
     fn counts_rows_only_for_writes() {

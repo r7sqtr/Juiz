@@ -7,6 +7,8 @@ use std::ops::Range;
 
 use juiz_core::DatabaseKind;
 
+use crate::lexer::{LexemeKind, LexicalRules, is_whitespace, lexeme_at};
+
 /// One statement of a script, with its place in the editor text.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SqlStatement {
@@ -31,24 +33,9 @@ pub fn statement_at(location: usize, statements: &[SqlStatement]) -> Option<&Sql
         .or_else(|| statements.first())
 }
 
-const QUOTE: u8 = b'\'';
-const DOUBLE_QUOTE: u8 = b'"';
-const BACKTICK: u8 = b'`';
-const DASH: u8 = b'-';
-const HASH: u8 = b'#';
-const SLASH: u8 = b'/';
-const STAR: u8 = b'*';
-const DOLLAR: u8 = b'$';
-const BACKSLASH: u8 = b'\\';
-const SPACE: u8 = b' ';
-const TAB: u8 = b'\t';
-const NEWLINE: u8 = b'\n';
-const CARRIAGE_RETURN: u8 = b'\r';
-
 struct Scanner<'a> {
     bytes: &'a [u8],
-    kind: DatabaseKind,
-    backslash_escapes: bool,
+    rules: LexicalRules,
     index: usize,
     delimiter: Vec<u8>,
     statement_start: usize,
@@ -60,8 +47,7 @@ impl<'a> Scanner<'a> {
     fn new(script: &'a str, kind: DatabaseKind, backslash_escapes: bool) -> Self {
         Self {
             bytes: script.as_bytes(),
-            kind,
-            backslash_escapes,
+            rules: LexicalRules::new(kind, backslash_escapes),
             index: 0,
             delimiter: b";".to_vec(),
             statement_start: 0,
@@ -72,7 +58,7 @@ impl<'a> Scanner<'a> {
 
     fn statements(mut self) -> Vec<SqlStatement> {
         while self.index < self.bytes.len() {
-            if self.kind == DatabaseKind::MySql
+            if self.rules.kind == DatabaseKind::MySql
                 && !self.has_content
                 && self.is_at_line_start()
                 && let Some(delimiter) = self.delimiter_command()
@@ -88,29 +74,22 @@ impl<'a> Scanner<'a> {
                 continue;
             }
 
-            let current = self.bytes[self.index];
-            match current {
-                QUOTE => {
-                    let escapes = self.backslash_escapes || (self.kind == DatabaseKind::PostgreSql && self.is_escape_string_prefix());
-                    self.skip_quoted(QUOTE, escapes);
+            let Some(lexeme) = lexeme_at(self.bytes, self.index, self.rules) else {
+                break;
+            };
+            match lexeme.kind {
+                LexemeKind::Whitespace | LexemeKind::LineComment | LexemeKind::BlockComment | LexemeKind::ExecutableComment => {
+                    self.index = lexeme.range.end;
                 }
-                DOUBLE_QUOTE => self.skip_quoted(DOUBLE_QUOTE, self.kind == DatabaseKind::MySql && self.backslash_escapes),
-                BACKTICK if self.kind == DatabaseKind::MySql => self.skip_quoted(BACKTICK, false),
-                DASH if self.is_line_comment_start() => self.skip_to_line_end(),
-                HASH if self.kind == DatabaseKind::MySql => self.skip_to_line_end(),
-                SLASH if self.peek(self.index + 1) == Some(STAR) => self.skip_block_comment(),
-                DOLLAR if self.kind == DatabaseKind::PostgreSql => match self.dollar_quote_tag() {
-                    Some(tag) => self.skip_dollar_quoted(&tag),
-                    None => {
-                        self.has_content = true;
-                        self.index += 1;
-                    }
-                },
-                _ => {
-                    if !is_whitespace(current) {
-                        self.has_content = true;
-                    }
-                    self.index += 1;
+                LexemeKind::String | LexemeKind::QuotedName => {
+                    self.has_content = true;
+                    self.index = lexeme.range.end;
+                }
+                LexemeKind::Word | LexemeKind::Number | LexemeKind::Symbol => {
+                    self.has_content = true;
+                    self.index = (lexeme.range.start + 1..lexeme.range.end)
+                        .find(|&position| self.matches(&self.delimiter, position))
+                        .unwrap_or(lexeme.range.end);
                 }
             }
         }
@@ -141,9 +120,9 @@ impl<'a> Scanner<'a> {
 
     fn is_at_line_start(&self) -> bool {
         let before = &self.bytes[..self.index];
-        match before.iter().rposition(|&unit| unit != SPACE && unit != TAB) {
+        match before.iter().rposition(|&unit| !is_blank(unit)) {
             None => true,
-            Some(position) => before[position] == NEWLINE || before[position] == CARRIAGE_RETURN,
+            Some(position) => matches!(before[position], b'\n' | b'\r'),
         }
     }
 
@@ -174,129 +153,20 @@ impl<'a> Scanner<'a> {
             return None;
         }
         let token = self.bytes[token_start..position].to_vec();
-        while position < self.bytes.len() && self.bytes[position] != NEWLINE {
+        while position < self.bytes.len() && self.bytes[position] != b'\n' {
             position += 1;
         }
         self.index = position;
         Some(token)
     }
 
-    fn skip_quoted(&mut self, closing: u8, backslash_escapes: bool) {
-        self.has_content = true;
-        self.index += 1;
-        while self.index < self.bytes.len() {
-            let current = self.bytes[self.index];
-            if backslash_escapes && current == BACKSLASH {
-                self.index += 2;
-                continue;
-            }
-            if current == closing {
-                if self.peek(self.index + 1) == Some(closing) {
-                    self.index += 2;
-                    continue;
-                }
-                self.index += 1;
-                return;
-            }
-            self.index += 1;
-        }
-    }
-
-    fn skip_to_line_end(&mut self) {
-        while self.index < self.bytes.len() && self.bytes[self.index] != NEWLINE {
-            self.index += 1;
-        }
-    }
-
-    fn skip_block_comment(&mut self) {
-        self.index += 2;
-        let mut depth = 1;
-        while self.index < self.bytes.len() {
-            if self.kind == DatabaseKind::PostgreSql && self.bytes[self.index] == SLASH && self.peek(self.index + 1) == Some(STAR) {
-                depth += 1;
-                self.index += 2;
-                continue;
-            }
-            if self.bytes[self.index] == STAR && self.peek(self.index + 1) == Some(SLASH) {
-                depth -= 1;
-                self.index += 2;
-                if depth == 0 {
-                    return;
-                }
-                continue;
-            }
-            self.index += 1;
-        }
-    }
-
-    fn dollar_quote_tag(&self) -> Option<Vec<u8>> {
-        if self.index > 0 && is_identifier_unit(self.bytes[self.index - 1]) {
-            return None;
-        }
-        let mut position = self.index + 1;
-        if self.peek(position).is_some_and(|first| first.is_ascii_digit()) {
-            return None;
-        }
-        while self.peek(position).is_some_and(is_identifier_unit) {
-            position += 1;
-        }
-        if self.peek(position) != Some(DOLLAR) {
-            return None;
-        }
-        Some(self.bytes[self.index..=position].to_vec())
-    }
-
-    fn skip_dollar_quoted(&mut self, tag: &[u8]) {
-        self.has_content = true;
-        self.index += tag.len();
-        while self.index < self.bytes.len() {
-            if self.matches(tag, self.index) {
-                self.index += tag.len();
-                return;
-            }
-            self.index += 1;
-        }
-    }
-
-    fn is_line_comment_start(&self) -> bool {
-        if self.peek(self.index + 1) != Some(DASH) {
-            return false;
-        }
-        if self.kind != DatabaseKind::MySql {
-            return true;
-        }
-        match self.peek(self.index + 2) {
-            None => true,
-            Some(next) => is_whitespace(next) || next < 0x20,
-        }
-    }
-
-    fn is_escape_string_prefix(&self) -> bool {
-        if self.index == 0 || !matches!(self.bytes[self.index - 1], b'E' | b'e') {
-            return false;
-        }
-        self.index < 2 || !is_identifier_unit(self.bytes[self.index - 2])
-    }
-
     fn matches(&self, pattern: &[u8], position: usize) -> bool {
         self.bytes.get(position..position + pattern.len()) == Some(pattern)
-    }
-
-    fn peek(&self, position: usize) -> Option<u8> {
-        self.bytes.get(position).copied()
     }
 }
 
 fn is_blank(unit: u8) -> bool {
-    unit == SPACE || unit == TAB
-}
-
-fn is_whitespace(unit: u8) -> bool {
-    matches!(unit, SPACE | TAB | NEWLINE | CARRIAGE_RETURN | 0x0C | 0x0B)
-}
-
-fn is_identifier_unit(unit: u8) -> bool {
-    unit.is_ascii_alphanumeric() || unit == b'_' || unit >= 0x80
+    unit == b' ' || unit == b'\t'
 }
 
 #[cfg(test)]
@@ -365,6 +235,23 @@ mod tests {
         let script = "/* a /* b; */ c; */ SELECT 1; SELECT 2";
         assert_eq!(texts(script, DatabaseKind::PostgreSql, false).last().map(String::as_str), Some("SELECT 2"));
         assert_eq!(texts(script, DatabaseKind::PostgreSql, false).len(), 2);
+    }
+
+    #[test]
+    fn keeps_dollar_signs_inside_postgresql_names() {
+        let script = "SELECT a$$$ FROM t; SELECT b$$$";
+        assert_eq!(texts(script, DatabaseKind::PostgreSql, false), ["SELECT a$$$ FROM t", "SELECT b$$$"]);
+    }
+
+    #[test]
+    fn ends_postgresql_line_comments_at_a_carriage_return() {
+        assert_eq!(texts("SELECT 1 -- a;\r; SELECT 2", DatabaseKind::PostgreSql, false), ["SELECT 1 -- a;", "SELECT 2"]);
+    }
+
+    #[test]
+    fn finds_custom_delimiters_right_after_words_and_symbols() {
+        let script = "DELIMITER $$\nBEGIN SELECT 1; END$$\nSELECT (2)$$\nDELIMITER //\nSELECT 3//SELECT 4";
+        assert_eq!(mysql_texts(script), ["BEGIN SELECT 1; END", "SELECT (2)", "SELECT 3", "SELECT 4"]);
     }
 
     #[test]

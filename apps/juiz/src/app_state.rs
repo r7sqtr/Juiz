@@ -1,11 +1,14 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use juiz_session::SessionFactory;
+use juiz_sql::secrets::redacted;
 use juiz_tunnel::SshTunnelOptions;
 use juiz_store::{
     CERVUS_KEYCHAIN_SERVICE, ColumnLayoutStore, ConnectionStore, KEYCHAIN_SERVICE, KeychainPasswordStore, PasswordStore, PinnedTableStore, QueryHistoryStore,
-    QueryTabStore, application_support_directory, cervus_application_support_directory, move_from_cervus,
+    QueryTabStore, StoreError, application_support_directory, cervus_application_support_directory, move_from_cervus, secure_data_directory,
+    write_private_file,
 };
 use gpui_kit::*;
 
@@ -35,7 +38,31 @@ impl AppState {
         if std::env::var_os("JUIZ_DATA_DIR").is_none() {
             move_from_cervus_once(&data_directory, passwords.as_ref());
         }
+        if let Err(error) = secure_data_directory(&data_directory) {
+            eprintln!("juiz: could not close {} to other users: {error}", data_directory.display());
+        }
         Self::install_with(data_directory, passwords, cx);
+        if let Err(error) = AppState::get(cx).remove_saved_passwords_once() {
+            eprintln!("juiz: passwords in the saved SQL were not removed: {error}");
+        }
+    }
+
+    /// Takes the passwords out of the history and query tabs that versions before 0.1.3 saved with them.
+    fn remove_saved_passwords_once(&self) -> Result<(), StoreError> {
+        let marker = self.data_directory.join("saved-passwords-removed");
+        if marker.exists() {
+            return Ok(());
+        }
+        for profile in self.connection_store.load()? {
+            let change = |sql: &str| match redacted(sql, profile.kind) {
+                Cow::Owned(changed) if changed != sql => Some(changed),
+                _ => None,
+            };
+            self.history.rewrite_sql(profile.id, change)?;
+            self.tabs.rewrite_text(profile.id, change)?;
+        }
+        write_private_file(&marker, b"")?;
+        Ok(())
     }
 
     /// Installs the state with a given data directory and password store, as snapshot mode does.

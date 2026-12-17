@@ -4,7 +4,7 @@ use juiz_core::{DatabaseKind, TlsMode};
 use juiz_tunnel::{SshEndpoint, SsmEndpoint};
 use uuid::Uuid;
 
-use crate::{ConnectionProfile, ConnectionTag, ConnectionUrl, SafeMode, TagColor};
+use crate::{ConnectionProfile, ConnectionTag, ConnectionUrl, SafeMode, TagColor, is_this_computer};
 
 /// Why a draft cannot be saved yet, in words for the user.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,7 +91,9 @@ pub struct ConnectionDraft {
     pub username: String,
     pub password: String,
     pub database: String,
-    pub tls_mode: TlsMode,
+    tls_mode: Option<TlsMode>,
+    /// A PEM file with extra certificate authorities; empty means only the system's.
+    pub tls_ca_file: String,
     /// The server is MariaDB. Only meaningful for MySQL.
     pub is_maria_db: bool,
     /// The tag's name; empty means no tag.
@@ -124,7 +126,8 @@ impl ConnectionDraft {
             username: String::new(),
             password: String::new(),
             database: String::new(),
-            tls_mode: TlsMode::Disabled,
+            tls_mode: None,
+            tls_ca_file: String::new(),
             is_maria_db: false,
             tag_name: String::new(),
             tag_color: TagColor::Gray,
@@ -165,7 +168,8 @@ impl ConnectionDraft {
             username: profile.username.clone(),
             password: password.unwrap_or_default().to_string(),
             database: profile.database.clone().unwrap_or_default(),
-            tls_mode: profile.tls_mode,
+            tls_mode: Some(profile.tls_mode),
+            tls_ca_file: profile.tls_ca_file.clone().unwrap_or_default(),
             is_maria_db: profile.is_maria_db,
             tag_name: profile.tag.as_ref().map(|tag| tag.name.clone()).unwrap_or_default(),
             tag_color: profile.tag.as_ref().map_or(TagColor::Gray, |tag| tag.color),
@@ -194,6 +198,23 @@ impl ConnectionDraft {
             self.port_text = kind.default_port().to_string();
         }
         self.kind = kind;
+    }
+
+    /// The chosen TLS mode. Until one is chosen, a direct connection to another computer verifies the server, and
+    /// a tunnel or this computer goes without TLS.
+    pub fn tls_mode(&self) -> TlsMode {
+        self.tls_mode.unwrap_or_else(|| {
+            if self.tunnel == TunnelKind::None && !is_this_computer(&self.host) { TlsMode::VerifyFull } else { TlsMode::Disabled }
+        })
+    }
+
+    /// Whether the password and the data would cross the network unencrypted.
+    pub fn is_exposed(&self) -> bool {
+        self.tls_mode() == TlsMode::Disabled && self.tunnel == TunnelKind::None && !is_this_computer(&self.host)
+    }
+
+    pub fn set_tls_mode(&mut self, tls_mode: TlsMode) {
+        self.tls_mode = Some(tls_mode);
     }
 
     pub fn is_production(&self) -> bool {
@@ -254,13 +275,16 @@ impl ConnectionDraft {
             self.port_text.trim().parse().ok(),
             non_empty(&self.database),
         )
+        .with_tls_mode(self.tls_mode())
         .to_string()
     }
 
-    /// Fills the server fields from a URL. Fields the URL leaves out keep their values, except the database.
+    /// Fills the server fields from a URL. Fields the URL leaves out keep their values, except the
+    /// database, and the password when the host changes, so that it is not sent to another server.
     pub fn apply(&mut self, url: &ConnectionUrl) {
         self.kind = url.kind();
         self.is_maria_db = url.is_maria_db();
+        let is_other_server = !self.host.trim().eq_ignore_ascii_case(&url.host);
         self.host = url.host.clone();
         self.port_text = url.port.unwrap_or_else(|| url.kind().default_port()).to_string();
         if !url.username.is_empty() {
@@ -268,10 +292,12 @@ impl ConnectionDraft {
         }
         if let Some(password) = &url.password {
             self.password = password.clone();
+        } else if is_other_server {
+            self.password.clear();
         }
         self.database = url.database.clone().unwrap_or_default();
         if let Some(tls_mode) = url.tls_mode {
-            self.tls_mode = tls_mode;
+            self.tls_mode = Some(tls_mode);
         }
     }
 
@@ -332,7 +358,8 @@ impl ConnectionDraft {
             port,
             username: self.username.trim().to_string(),
             database: non_empty(&self.database),
-            tls_mode: self.tls_mode,
+            tls_mode: self.tls_mode(),
+            tls_ca_file: non_empty(&self.tls_ca_file),
             is_maria_db: self.kind == DatabaseKind::MySql && self.is_maria_db,
             tag: if tag_name.is_empty() { None } else { Some(ConnectionTag::new(tag_name, self.tag_color)) },
             is_production: self.is_production,

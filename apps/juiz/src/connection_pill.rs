@@ -10,7 +10,7 @@ use gpui_kit::*;
 
 use crate::assets::icon;
 use crate::commands::{Disconnect, EditConnection};
-use crate::connections::appearance::{engine_with_version, route, safe_mode_explanation, safe_mode_title, tag_label};
+use crate::connections::appearance::{engine_with_version, route, safe_mode_explanation, safe_mode_title, tag_label, tls_summary};
 use crate::i18n::{tr, trf};
 use crate::shell::chrome::{Segment, SegmentStyle, Trigger, menu_shadow, plain_button, segmented};
 use crate::theme::{CODE_FONT, palette};
@@ -151,6 +151,7 @@ fn connection_panel(workspace: &Entity<Workspace>, cx: &App) -> AnyElement {
         detail_row(tr("Database"), model.database_name(), true, cx),
         detail_row(tr("User"), profile.username.clone(), true, cx),
         detail_row(tr("Via"), route(&profile), false, cx),
+        detail_row("TLS".into(), tls_summary(&profile).to_string(), false, cx),
     ];
     div()
         .flex()

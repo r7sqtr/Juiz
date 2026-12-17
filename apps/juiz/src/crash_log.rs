@@ -1,10 +1,11 @@
 //! Keeps the message and backtrace of every panic in a log file, so a crash can be read after the app is gone.
 
 use std::backtrace::Backtrace;
-use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::panic::PanicHookInfo;
 use std::path::{Path, PathBuf};
+
+use juiz_store::{create_private_directory, open_private_for_append};
 
 /// Where crash logs go: `~/Library/Logs/Juiz` on macOS, a `logs` folder in the data directory elsewhere.
 pub fn log_directory() -> Option<PathBuf> {
@@ -30,10 +31,10 @@ pub fn install() {
 }
 
 fn write(directory: &Path, info: &PanicHookInfo) -> std::io::Result<()> {
-    std::fs::create_dir_all(directory)?;
+    create_private_directory(directory)?;
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
     let path = directory.join(format!("panic-{stamp}.log"));
-    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+    let mut file = open_private_for_append(&path)?;
     let thread = std::thread::current();
     writeln!(file, "thread '{}' {info}", thread.name().unwrap_or("<unnamed>"))?;
     writeln!(file, "version {}", env!("CARGO_PKG_VERSION"))?;

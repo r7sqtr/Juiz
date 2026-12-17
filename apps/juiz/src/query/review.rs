@@ -66,11 +66,11 @@ impl ReviewSheet {
         let (sql, summary, profile, database, safe_mode) = {
             let tab = tab.read(cx);
             let workspace = tab.workspace().read(cx);
-            (tab.change_preview_sql(cx), tab.change_summary(), workspace.profile().clone(), workspace.database_name(), workspace.safe_mode())
+            (tab.change_preview_sql(cx), tab.change_summary(), workspace.profile().clone(), workspace.confirmation_name(), workspace.safe_mode())
         };
         let requires_name = profile.is_production && safe_mode != SafeMode::Off;
         let typed_name = requires_name.then(|| cx.new(|cx| InputState::new(window, cx).placeholder(database.clone())));
-        let sql_view = cx.new(|cx| EditorState::new(window, cx).language("sql").soft_wrap(false).line_number(false).default_value(sql.clone()));
+        let sql_view = cx.new(|cx| EditorState::new(window, cx).language("sql").soft_wrap(false).line_number(false).default_value(crate::confirm::visible_characters(&sql).into_owned()));
         let subscriptions = typed_name.iter().map(|name| cx.subscribe(name, |_, _, _: &InputEvent, cx| cx.notify())).collect();
         let focus = cx.focus_handle();
         Self { tab, sql, sql_view, summary, profile, database, typed_name, is_committing: false, focus, _subscriptions: subscriptions }

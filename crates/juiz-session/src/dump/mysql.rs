@@ -7,7 +7,7 @@ use juiz_core::{CellValue, ErrorKind, QueryEvent, QueryResult};
 use juiz_db::Connection;
 
 use super::literal::{ValueStyle, body_delimiter, mysql_identifier, mysql_string, push_mysql_value, without_definer};
-use super::{CancelToken, DumpError, DumpObjectKind, DumpSelection, DumpSummary, DumpableTable, Omission, Output, TransferProgress, dependency_order, unless_cancelled};
+use super::{CancelToken, DumpError, DumpObjectKind, DumpSelection, DumpSummary, DumpableTable, Omission, Output, TransferProgress, comment_line, dependency_order, heading, unless_cancelled};
 
 /// INSERT statements end once they reach about this size, as mysqldump's default `net_buffer_length` does.
 const STATEMENT_SIZE: usize = 1024 * 1024;
@@ -148,10 +148,11 @@ pub(super) async fn dump(
         omissions.push(Omission { kind: "packages", names: packages });
     }
 
-    output.push_str(&format!("-- Juiz dump of MySQL database {} (server {version})\n-- Dumped at {dumped_at} UTC\n", mysql_identifier(database)));
+    output.push_str(&comment_line(&format!("Juiz dump of MySQL database {} (server {version})", mysql_identifier(database))));
+    output.push_str(&comment_line(&format!("Dumped at {dumped_at} UTC")));
     output.push_str("-- Not included:\n");
     for omission in &omissions {
-        output.push_str(&format!("--   {}\n", single_line(&omission.to_string())));
+        output.push_str(&comment_line(&format!("  {omission}")));
     }
     output.push_str("\n");
     output.push_str(HEADER);
@@ -172,14 +173,15 @@ pub(super) async fn dump(
         if has_structure {
             let create = rows(connection, &format!("SHOW CREATE TABLE {name}"), cancel).await?;
             let create = cell(&create, 0, 1);
-            output.push_str(&format!("\n--\n-- {} structure for {name}\n--\n\nDROP TABLE IF EXISTS {name};\n{create};\n", if relation.kind == RelationKind::Sequence { "Sequence" } else { "Table" }));
+            output.push_str(&heading(&format!("{} structure for {name}", if relation.kind == RelationKind::Sequence { "Sequence" } else { "Table" })));
+            output.push_str(&format!("DROP TABLE IF EXISTS {name};\n{create};\n"));
         }
         if has_data {
             if relation.kind == RelationKind::Sequence {
                 let next = rows(connection, &format!("SELECT next_not_cached_value FROM {name}"), cancel).await?;
                 output.push_str(&format!("\nSELECT SETVAL({name}, {}, 0);\n", cell(&next, 0, 0)));
             } else if let Some(names) = columns.get(&relation.name) {
-                output.push_str(&format!("\n--\n-- Dumping data for table {name}\n--\n\n"));
+                output.push_str(&heading(&format!("Dumping data for table {name}")));
                 total_rows += dump_rows(connection, &name, names, statement_size, output, progress, cancel).await?;
             }
         }
@@ -193,7 +195,8 @@ pub(super) async fn dump(
     }
     for (name, create) in &views {
         let name = mysql_identifier(name);
-        output.push_str(&format!("\n--\n-- View structure for {name}\n--\n\nDROP VIEW IF EXISTS {name};\n{};\n", without_definer(create)));
+        output.push_str(&heading(&format!("View structure for {name}")));
+        output.push_str(&format!("DROP VIEW IF EXISTS {name};\n{};\n", without_definer(create)));
     }
     for program in programs.iter().filter(|program| program.kind == "TRIGGER" || program.kind == "EVENT") {
         push_program(output, program);
@@ -369,7 +372,8 @@ fn push_program(output: &mut Output, program: &Program) {
     let title = format!("{}{}", &program.kind[..1], program.kind[1..].to_ascii_lowercase());
     let create = without_definer(&program.create);
     let delimiter = body_delimiter(&create);
-    output.push_str(&format!("\n--\n-- {title} {name}\n--\n\nDROP {} IF EXISTS {name};\n", program.kind));
+    output.push_str(&heading(&format!("{title} {name}")));
+    output.push_str(&format!("DROP {} IF EXISTS {name};\n", program.kind));
     output.push_str(&format!("/*!50003 SET @saved_sql_mode = @@sql_mode */;\n/*!50003 SET sql_mode = {} */;\n", mysql_string(&program.sql_mode)));
     if let Some(time_zone) = &program.time_zone {
         output.push_str(&format!("/*!50106 SET @saved_time_zone = @@time_zone */;\n/*!50106 SET time_zone = {} */;\n", mysql_string(time_zone)));
@@ -397,6 +401,43 @@ fn cell(rows: &[Vec<CellValue>], row: usize, index: usize) -> String {
     rows.get(row).map(|row| text(row, index)).unwrap_or_default()
 }
 
-fn single_line(text: &str) -> String {
-    text.replace(['\n', '\r'], " ")
+#[cfg(test)]
+mod tests {
+    use super::super::script::{Item, Splitter};
+    use super::*;
+
+    #[tokio::test]
+    async fn names_with_line_breaks_add_no_statements() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("dump.sql");
+        let mut output = Output::create(&path, TransferProgress::new()).unwrap();
+        let program = Program {
+            kind: "PROCEDURE",
+            name: "p\nCREATE TABLE injected (id INT);\r\n-- ".into(),
+            sql_mode: String::new(),
+            time_zone: None,
+            create: "CREATE PROCEDURE `p`() BEGIN SELECT ';; $$ // ;;;; $$$$ $$$$$$$$'; END".into(),
+        };
+        push_program(&mut output, &program);
+        output.finish().await.unwrap();
+
+        let script = std::fs::read(&path).unwrap();
+        let mut splitter = Splitter::new(juiz_core::DatabaseKind::MySql, "shop", true);
+        let mut items = Vec::new();
+        for line in script.split_inclusive(|byte| *byte == b'\n') {
+            splitter.push_line(line, &mut items).unwrap();
+        }
+        splitter.finish(&mut items);
+        let statements: Vec<String> = items
+            .into_iter()
+            .filter_map(|item| match item {
+                Item::Statement { sql, .. } => Some(String::from_utf8(sql).unwrap()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(statements.len(), 5, "{statements:?}");
+        assert_eq!(statements[0], format!("DROP PROCEDURE IF EXISTS {}", mysql_identifier(&program.name)));
+        assert_eq!(statements[3], program.create);
+        assert!(statements.iter().all(|sql| !sql.starts_with("CREATE TABLE")), "{statements:?}");
+    }
 }

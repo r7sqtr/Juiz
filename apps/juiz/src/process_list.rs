@@ -164,9 +164,16 @@ impl ProcessListView {
         } else {
             (trf("Stop the query of connection %lld?", &[&id]), tr("The statement fails with an error; its transaction stays open."), tr("Stop Query"))
         };
-        let answer = window.prompt(PromptLevel::Warning, &message, Some(&detail), &[PromptButton::Ok(action), PromptButton::Cancel(tr("Cancel"))], cx);
+        let workspace = self.workspace.read(cx);
+        let (profile, database) = (workspace.profile().clone(), workspace.database_name());
+        let answer = if profile.is_production {
+            crate::confirm::confirm_production_action(message, &detail, action, &profile, &database, window.window_handle(), cx)
+        } else {
+            let answer = window.prompt(PromptLevel::Warning, &message, Some(&detail), &[PromptButton::Ok(action), PromptButton::Cancel(tr("Cancel"))], cx);
+            cx.background_executor().spawn(async move { answer.await == Ok(0) })
+        };
         cx.spawn(async move |this, cx| {
-            if answer.await != Ok(0) {
+            if !answer.await {
                 return;
             }
             let Ok(stopping) = this.update(cx, |this, cx| this.stop(id, terminate, cx)) else {

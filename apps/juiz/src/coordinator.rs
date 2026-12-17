@@ -25,7 +25,10 @@ pub fn show_error(window: AnyWindowHandle, title: SharedString, detail: String, 
 }
 
 /// Asks whether to trust an SSH host key. Resolves to `true` when the user chose to trust it.
-async fn confirm_trust(window: AnyWindowHandle, host: String, fingerprints: Vec<String>, cx: &mut AsyncApp) -> bool {
+async fn confirm_trust(window: AnyWindowHandle, host: String, fingerprints: Vec<String>, previously_known: bool, cx: &mut AsyncApp) -> bool {
+    if previously_known {
+        return confirm_other_key(window, host, fingerprints, cx).await;
+    }
     let message = trf("Trust the SSH host key of %@?", &[&host]);
     let detail = format!(
         "{} {}\n\n{}",
@@ -35,6 +38,19 @@ async fn confirm_trust(window: AnyWindowHandle, host: String, fingerprints: Vec<
     );
     let answer = cx.update(|cx| prompt(window, PromptLevel::Warning, message, Some(detail), vec![PromptButton::Ok(tr("Trust and Connect")), PromptButton::Cancel(tr("Cancel"))], cx));
     answer.await == Some(0)
+}
+
+/// Asks whether to trust a key of a host that other keys are saved for. Return cancels.
+async fn confirm_other_key(window: AnyWindowHandle, host: String, fingerprints: Vec<String>, cx: &mut AsyncApp) -> bool {
+    let message = trf("%@ presents a different SSH host key", &[&host]);
+    let detail = format!(
+        "{}\n\n{}",
+        tr("Another key is already saved for this host, so someone may be intercepting the connection. Continue only if your administrator confirms that this key is new."),
+        fingerprints.join("\n")
+    );
+    let buttons = vec![PromptButton::Ok(tr("Cancel")), PromptButton::Other(tr("Trust the Different Key"))];
+    let answer = cx.update(|cx| prompt(window, PromptLevel::Critical, message, Some(detail), buttons, cx));
+    answer.await == Some(1)
 }
 
 /// Opens a session, asking the user in `window` about each unknown SSH host key along the way (jump hosts first).
@@ -71,7 +87,7 @@ pub async fn open_session(
                     Some(Err(error)) => return Err(SessionError::Tunnel(error)),
                     None => return Err(SessionError::Tunnel(SshTunnelError::Stopped)),
                 };
-                if !confirm_trust(window, host_keys.host.clone(), host_keys.fingerprints.clone(), cx).await {
+                if !confirm_trust(window, host_keys.host.clone(), host_keys.fingerprints.clone(), host_keys.previously_known, cx).await {
                     return Ok(None);
                 }
                 factory.trust(&host_keys)?;

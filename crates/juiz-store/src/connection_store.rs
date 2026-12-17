@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::files::{is_not_found, sorted_json, write_private_file};
+use crate::files::{create_private_directory, is_not_found, sorted_json, write_private_file};
 use crate::{ConnectionProfile, StoreError, application_support_directory};
 
 const CURRENT_VERSION: i64 = 1;
@@ -63,7 +63,7 @@ impl ConnectionStore {
     pub fn save(&self, profiles: &[ConnectionProfile]) -> Result<(), StoreError> {
         let data = sorted_json(&DocumentOut { version: CURRENT_VERSION, connections: profiles }, true)?;
         if let Some(parent) = self.file_path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
+            create_private_directory(parent)?;
         }
         write_private_file(&self.file_path, &data)?;
         Ok(())

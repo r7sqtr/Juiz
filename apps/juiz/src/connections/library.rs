@@ -4,7 +4,10 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use juiz_store::{ConnectionDraft, ConnectionProfile, ConnectionStore, ConnectionTag, PasswordStore, PasswordStoreError, SecretKind, StoreError};
+use juiz_store::{
+    ColumnLayoutStore, ConnectionDraft, ConnectionProfile, ConnectionStore, ConnectionTag, PasswordStore, PasswordStoreError, PinnedTableStore, QueryHistoryStore, QueryTabStore,
+    SecretKind, StoreError,
+};
 use chrono::TimeZone;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -52,11 +55,9 @@ impl ListMemory {
     fn save(&self, path: &Path) -> std::io::Result<()> {
         let data = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
         if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
+            juiz_store::create_private_directory(parent)?;
         }
-        let temporary = path.with_extension("json.tmp");
-        std::fs::write(&temporary, data)?;
-        std::fs::rename(&temporary, path)
+        juiz_store::write_private_file(path, &data)
     }
 }
 
@@ -113,11 +114,30 @@ pub fn store_error_message(error: &StoreError) -> String {
     }
 }
 
+/// Where working with a connection leaves files: its SQL and how its tables are shown.
+#[derive(Clone)]
+pub struct ConnectionTraces {
+    pub history: Arc<QueryHistoryStore>,
+    pub tabs: Arc<QueryTabStore>,
+    pub pins: Arc<PinnedTableStore>,
+    pub layouts: Arc<ColumnLayoutStore>,
+}
+
+impl ConnectionTraces {
+    fn forget(&self, id: Uuid) -> Result<(), StoreError> {
+        self.history.clear(id)?;
+        self.tabs.remove_all(id)?;
+        self.pins.forget_connection(id)?;
+        self.layouts.forget_connection(id)
+    }
+}
+
 /// The saved connections with what the list remembers about them, kept in step with `connections.json`,
 /// the password store and the list's memory file. Every change is written at once.
 pub struct ConnectionLibrary {
     store: ConnectionStore,
     passwords: Arc<dyn PasswordStore>,
+    traces: ConnectionTraces,
     memory_path: PathBuf,
     profiles: Vec<ConnectionProfile>,
     memory: ListMemory,
@@ -126,9 +146,9 @@ pub struct ConnectionLibrary {
 
 impl ConnectionLibrary {
     /// Reads the saved connections and the list's memory.
-    pub fn open(store: ConnectionStore, passwords: Arc<dyn PasswordStore>, memory_path: PathBuf) -> Self {
+    pub fn open(store: ConnectionStore, passwords: Arc<dyn PasswordStore>, traces: ConnectionTraces, memory_path: PathBuf) -> Self {
         let memory = ListMemory::load(&memory_path);
-        let mut library = Self { store, passwords, memory_path, profiles: Vec::new(), memory, load_error: None };
+        let mut library = Self { store, passwords, traces, memory_path, profiles: Vec::new(), memory, load_error: None };
         library.reload();
         library
     }
@@ -217,13 +237,14 @@ impl ConnectionLibrary {
         Ok(Some(copy_id))
     }
 
-    /// Removes the connection with its saved passwords.
+    /// Removes the connection with its saved passwords, query history, query tabs, pinned tables and column layouts.
     pub fn delete(&mut self, id: Uuid) -> Result<(), LibraryError> {
         self.ensure_loaded()?;
         let remaining: Vec<ConnectionProfile> = self.profiles.iter().filter(|profile| profile.id != id).cloned().collect();
         self.write(remaining)?;
         self.passwords.set_database_password(None, id)?;
         self.passwords.set_password(None, id, SecretKind::Ssh)?;
+        self.traces.forget(id)?;
         if self.memory.recent.remove(&id).is_some() {
             self.write_memory()?;
         }
@@ -583,13 +604,16 @@ mod tests {
     use std::sync::Arc;
 
     use juiz_core::DatabaseKind;
-    use juiz_store::{ConnectionProfile, ConnectionStore, ConnectionTag, InMemoryPasswordStore, PasswordStore, SecretKind, TagColor};
+    use juiz_store::{
+        ColumnLayoutStore, ConnectionProfile, ConnectionStore, ConnectionTag, InMemoryPasswordStore, PasswordStore, PinnedTableStore, QueryHistoryEntry, QueryHistoryStore,
+        QueryTabStore, SecretKind, TagColor,
+    };
     use uuid::Uuid;
 
     use chrono::{FixedOffset, Utc};
 
     use super::{
-        Age, Category, ConnectionLibrary, DATE_TIME_PATTERN, RecentEntry, age, connected_at_text, folders, moved_before, moved_to_folder, natural_cmp, recent_text, sections, tags,
+        Age, Category, ConnectionLibrary, ConnectionTraces, DATE_TIME_PATTERN, RecentEntry, age, connected_at_text, folders, moved_before, moved_to_folder, natural_cmp, recent_text, sections, tags,
         visible_profiles, with_profile_saved,
     };
     use crate::connections::appearance::time_text;
@@ -614,7 +638,13 @@ mod tests {
     fn library_in(directory: &std::path::Path, passwords: Arc<InMemoryPasswordStore>) -> ConnectionLibrary {
         let store = ConnectionStore::new(directory.join("connections.json"));
         let shared: Arc<dyn PasswordStore> = passwords;
-        ConnectionLibrary::open(store, shared, directory.join("connection-list.json"))
+        let traces = ConnectionTraces {
+            history: Arc::new(QueryHistoryStore::new(directory.join("history"))),
+            tabs: Arc::new(QueryTabStore::new(directory.join("editors"))),
+            pins: Arc::new(PinnedTableStore::new(directory.join("pinned-tables.json"))),
+            layouts: Arc::new(ColumnLayoutStore::new(directory.join("column-layouts.json"))),
+        };
+        ConnectionLibrary::open(store, shared, traces, directory.join("connection-list.json"))
     }
 
     #[test]
@@ -750,7 +780,15 @@ mod tests {
         assert_eq!(reopened.recent(saved.id).map(|entry| entry.server_version.as_str()), Some("16.4"));
         assert_eq!(reopened.folders(), vec!["Empty", "Shop"]);
 
+        for id in [saved.id, copy] {
+            library.traces.history.append(&[QueryHistoryEntry::new("SELECT 1", true)], id).expect("append");
+            library.traces.tabs.save_text("SELECT 1", id, id).expect("save");
+        }
         library.delete(saved.id).expect("delete");
+        assert!(library.traces.history.load(saved.id).expect("load").is_empty());
+        assert_eq!(library.traces.tabs.text(saved.id, saved.id), "");
+        assert_eq!(library.traces.history.load(copy).expect("load").len(), 1);
+        assert_eq!(library.traces.tabs.text(copy, copy), "SELECT 1");
         assert_eq!(passwords.database_password(saved.id).expect("read"), None);
         assert_eq!(passwords.password(saved.id, SecretKind::Ssh).expect("read"), None);
         assert!(library.recent(saved.id).is_none());
