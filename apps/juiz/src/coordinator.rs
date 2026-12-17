@@ -129,7 +129,7 @@ pub fn connect(profile: ConnectionProfile, window: &mut Window, cx: &mut App) {
             Ok(None) => crate::trace::mark("connect: cancelled (host key not trusted)"),
             Err(error) => {
                 crate::trace::mark("connect: failed");
-                let _ = cx.update(|cx| show_error(handle, title, error.to_string(), cx));
+                let _ = cx.update(|cx| show_error(handle, title, tr(&error.to_string()).to_string(), cx));
             }
         }
     })

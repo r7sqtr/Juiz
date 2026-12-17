@@ -409,7 +409,7 @@ impl ConnectionForm {
                 this.test_state = match result {
                     Ok(Some(version)) => TestState::Succeeded { milliseconds: elapsed, detail: format!("{} · {}", engine_with_version(&profile, Some(&version)), route(&profile)) },
                     Ok(None) => TestState::Idle,
-                    Err(error) => TestState::Failed(error.to_string().into()),
+                    Err(error) => TestState::Failed(tr(&error.to_string())),
                 };
                 cx.notify();
             });
@@ -994,6 +994,7 @@ impl ConnectionForm {
         };
         let footnote: Option<SharedString> = match self.draft.tunnel {
             TunnelKind::None => None,
+            TunnelKind::Ssh if cfg!(target_os = "windows") => Some(tr("Juiz runs the OpenSSH client with your ~/.ssh/config. Password login and jump hosts are not supported on Windows yet.")),
             TunnelKind::Ssh => Some(tr("Juiz runs /usr/bin/ssh with your ~/.ssh/config. Jump hosts use keys; the password option applies to the last SSH host only and is kept in the keychain.")),
             TunnelKind::Ssm => Some(tr("Juiz runs the aws command (AWS CLI v2 with the Session Manager plugin) to forward the database port through the instance. The database host is resolved from the instance.")),
         };
