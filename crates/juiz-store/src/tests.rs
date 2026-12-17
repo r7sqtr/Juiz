@@ -263,6 +263,7 @@ mod connection_draft_tests {
             port: 3307,
             database: Some("main".into()),
             tls_mode: TlsMode::Required,
+            tls_ca_file: Some("~/ca.pem".into()),
             is_maria_db: true,
             tag: Some(ConnectionTag::new("prod", TagColor::Purple)),
             is_production: true,
@@ -641,6 +642,99 @@ mod pinned_table_store_tests {
     }
 }
 
+mod private_file_tests {
+    use super::*;
+
+    #[test]
+    fn forgetting_a_connection_removes_everything_saved_for_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let (gone, kept) = (Uuid::new_v4(), Uuid::new_v4());
+        let tabs = QueryTabStore::new(directory.path().join("editors"));
+        let pins = PinnedTableStore::new(directory.path().join("pins.json"));
+        let layouts = ColumnLayoutStore::new(directory.path().join("layouts.json"));
+        let layout = ColumnLayout { hidden: ["email".to_string()].into(), ..Default::default() };
+        for id in [gone, kept] {
+            tabs.save_text("SELECT 1", id, id).unwrap();
+            pins.set_pinned(["users".to_string()].into(), &PinnedTableStore::key(id, "shop")).unwrap();
+            layouts.set_layout(layout.clone(), &ColumnLayoutStore::key(id, None, "users")).unwrap();
+        }
+        std::fs::write(tabs.directory().join(format!("{}.sql", uuid_string(gone))), "SELECT 2").unwrap();
+
+        tabs.remove_all(gone).unwrap();
+        pins.forget_connection(gone).unwrap();
+        layouts.forget_connection(gone).unwrap();
+        tabs.remove_all(gone).unwrap();
+
+        assert_eq!(std::fs::read_dir(tabs.directory()).unwrap().count(), 1);
+        assert_eq!(tabs.text(kept, kept), "SELECT 1");
+        assert!(pins.pinned(&PinnedTableStore::key(gone, "shop")).is_empty());
+        assert!(!pins.pinned(&PinnedTableStore::key(kept, "shop")).is_empty());
+        assert_eq!(layouts.layout(&ColumnLayoutStore::key(gone, None, "users")), None);
+        assert_eq!(layouts.layout(&ColumnLayoutStore::key(kept, None, "users")), Some(layout));
+    }
+
+    #[test]
+    fn rewrites_saved_sql_in_place() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = QueryHistoryStore::new(directory.path().join("history"));
+        let tabs = QueryTabStore::new(directory.path().join("editors"));
+        let (id, tab) = (Uuid::new_v4(), Uuid::new_v4());
+        history.append(&[QueryHistoryEntry::new("SELECT 1", true), QueryHistoryEntry::new("old", true)], id).unwrap();
+        tabs.save_text("old", tab, id).unwrap();
+
+        let change = |sql: &str| (sql == "old").then(|| "new".to_string());
+        history.rewrite_sql(id, change).unwrap();
+        tabs.rewrite_text(id, change).unwrap();
+        tabs.rewrite_text(Uuid::new_v4(), change).unwrap();
+
+        let entries = history.load(id).unwrap();
+        assert_eq!(entries.iter().map(|entry| entry.sql.as_str()).collect::<Vec<_>>(), ["new", "SELECT 1"]);
+        assert_eq!(tabs.text(tab, id), "new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closes_folders_and_files_an_earlier_version_left_open() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().join("Juiz");
+        let history = data.join("history");
+        std::fs::create_dir_all(&history).unwrap();
+        std::fs::write(history.join("a.jsonl"), "{}").unwrap();
+        for (path, open) in [(data.clone(), 0o755), (history.clone(), 0o755), (history.join("a.jsonl"), 0o644)] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(open)).unwrap();
+        }
+
+        secure_data_directory(&data).unwrap();
+
+        assert_eq!(mode(&data), 0o700);
+        assert_eq!(mode(&history), 0o700);
+        assert_eq!(mode(&history.join("a.jsonl")), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_a_file_keeps_its_permissions_and_links() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("query.sql");
+        let link = directory.path().join("link.sql");
+        replace_file(&file, b"SELECT 1").unwrap();
+        assert_eq!(mode(&file), 0o600);
+
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        replace_file(&link, b"SELECT 2").unwrap();
+
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "SELECT 2");
+        assert_eq!(mode(&file), 0o640);
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
+}
+
 mod connection_url_tests {
     use super::*;
 
@@ -700,8 +794,71 @@ mod connection_url_tests {
         assert_eq!(draft.username, "root");
         assert_eq!(draft.password, "pw");
         assert_eq!(draft.database, "app");
-        assert_eq!(draft.tls_mode, TlsMode::Required);
-        assert_eq!(draft.connection_url(), "mariadb://root@10.0.0.5:3306/app");
+        assert_eq!(draft.tls_mode(), TlsMode::Required);
+        assert_eq!(draft.connection_url(), "mariadb://root@10.0.0.5:3306/app?ssl-mode=REQUIRED");
+    }
+
+    #[test]
+    fn never_falls_back_to_plain_text_without_saying_so() {
+        for setting in ["sslmode=prefer", "ssl-mode=PREFERRED", "ssl=true", "sslmode=allow"] {
+            let url = ConnectionUrl::parse(&format!("postgresql://u@db.example/app?{setting}")).unwrap();
+            assert_eq!(url.tls_mode, Some(TlsMode::Required), "{setting}");
+        }
+        for setting in ["sslmode=requird", "sslmode=verify_full_", "ssl-mode="] {
+            assert!(ConnectionUrl::parse(&format!("postgresql://u@db.example/app?{setting}")).is_err(), "{setting}");
+        }
+    }
+
+    #[test]
+    fn copied_urls_keep_the_tls_mode() {
+        for (kind, mode) in [
+            (DatabaseKind::PostgreSql, TlsMode::Required),
+            (DatabaseKind::PostgreSql, TlsMode::VerifyFull),
+            (DatabaseKind::MySql, TlsMode::Required),
+            (DatabaseKind::MySql, TlsMode::VerifyFull),
+        ] {
+            let profile = ConnectionProfile { tls_mode: mode, ..ConnectionProfile::new("p", kind, "db.example", "app") };
+            assert_eq!(ConnectionUrl::parse(&profile.connection_url()).unwrap().tls_mode, Some(mode));
+        }
+    }
+
+    #[test]
+    fn a_url_for_another_server_drops_the_saved_password() {
+        let profile = ConnectionProfile::new("p", DatabaseKind::PostgreSql, "db.example", "app");
+        let mut draft = ConnectionDraft::from_profile(&profile, Some("pw"), None);
+
+        draft.apply(&ConnectionUrl::parse("postgresql://app@DB.example/shop").unwrap());
+        assert_eq!(draft.password, "pw");
+
+        draft.apply(&ConnectionUrl::parse("postgresql://app@other.example/shop").unwrap());
+        assert_eq!(draft.password, "");
+    }
+
+    #[test]
+    fn new_connections_to_other_computers_verify_the_server() {
+        let mut draft = ConnectionDraft::new(DatabaseKind::PostgreSql);
+        for local in ["127.0.0.1", "localhost", "::1", "[::1]"] {
+            draft.host = local.into();
+            assert_eq!(draft.tls_mode(), TlsMode::Disabled, "{local}");
+        }
+        draft.host = "db.example".into();
+        assert_eq!(draft.tls_mode(), TlsMode::VerifyFull);
+
+        draft.set_uses_ssh(true);
+        assert_eq!(draft.tls_mode(), TlsMode::Disabled);
+
+        draft.set_uses_ssh(false);
+        draft.set_tls_mode(TlsMode::Disabled);
+        assert_eq!(draft.tls_mode(), TlsMode::Disabled);
+    }
+
+    #[test]
+    fn tells_connections_exposed_to_the_network() {
+        let profile = ConnectionProfile::new("p", DatabaseKind::MySql, "db.example", "app");
+        assert!(profile.is_exposed());
+        assert!(!ConnectionProfile { tls_mode: TlsMode::Required, ..profile.clone() }.is_exposed());
+        assert!(!ConnectionProfile { ssh: Some(SshEndpoint::new("bastion")), ..profile.clone() }.is_exposed());
+        assert!(!ConnectionProfile { host: "127.0.0.1".into(), ..profile }.is_exposed());
     }
 }
 

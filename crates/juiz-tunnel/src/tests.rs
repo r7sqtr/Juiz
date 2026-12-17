@@ -115,6 +115,25 @@ mod ssh_command_tests {
         assert!(contains(&arguments, "GlobalKnownHostsFile=/dev/null"));
         assert_eq!(arguments[arguments.len() - 3..], ["--", "bastion", "true"]);
     }
+
+    #[test]
+    fn every_route_ignores_forwarding_and_sharing_from_the_ssh_configuration() {
+        let jump = SshEndpoint { jump_hosts: Vec::new(), ..SshEndpoint::new("jump") };
+        let endpoint = SshEndpoint { jump_hosts: vec![jump], ..SshEndpoint::new("bastion") };
+        let tunnel = ssh_command::tunnel_arguments(&endpoint, 20000, "db", 5432, &options()).unwrap();
+        let probe = ssh_command::host_key_probe_arguments(&endpoint, "/tmp/probe/known_hosts", &options()).unwrap();
+
+        for option in ["ForwardAgent=no", "ForwardX11=no", "ControlMaster=no", "ControlPath=none", "PermitLocalCommand=no"] {
+            for arguments in [&tunnel, &probe] {
+                assert!(adjacent_pair(arguments, "-o", option), "{option}");
+                let proxy = arguments.iter().find(|argument| argument.starts_with("ProxyCommand=")).unwrap();
+                assert!(proxy.contains(&format!("'-o' '{option}'")), "{option}");
+            }
+        }
+        assert!(adjacent_pair(&probe, "-o", "ClearAllForwardings=yes"));
+        assert!(adjacent_pair(&probe, "-o", "HashKnownHosts=no"));
+        assert!(!tunnel.iter().any(|argument| argument.contains("ClearAllForwardings")));
+    }
 }
 
 mod jump_host_and_password_tests {
@@ -285,8 +304,8 @@ mod local_port_tests {
 }
 
 mod host_key_trust_tests {
-    use crate::HostKeyProbeResult;
     use crate::host_keys;
+    use crate::{HostKeyProbeResult, SshEndpoint};
 
     #[test]
     fn appends_keys_with_owner_only_permissions() {
@@ -325,6 +344,21 @@ mod host_key_trust_tests {
 
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "old ssh-ed25519 AAAAold\nnew ssh-ed25519 AAAAnew\n");
     }
+
+    #[test]
+    fn looks_hosts_up_under_their_configured_and_recorded_names() {
+        let names = |port: Option<u16>, lines: &[&str]| {
+            let hop = SshEndpoint { port, ..SshEndpoint::new("bastion") };
+            host_keys::recorded_names(&hop, &lines.iter().map(|line| (*line).to_string()).collect::<Vec<_>>())
+        };
+
+        assert_eq!(names(None, &["bastion ssh-ed25519 AAAA"]), ["bastion"]);
+        assert_eq!(names(Some(22), &["10.0.0.5 ssh-ed25519 AAAA"]), ["bastion", "10.0.0.5"]);
+        assert_eq!(
+            names(Some(2222), &["[bastion.example.com]:2222,[10.0.0.5]:2222 ssh-ed25519 AAAA", "|1|salt|hash ssh-rsa AAAA"]),
+            ["[bastion]:2222", "[bastion.example.com]:2222"]
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -336,7 +370,8 @@ mod process_tests {
 
     use super::*;
     use crate::forwarding::{AskpassHandoff, ForwardingProcess};
-    use crate::{SshTunnel, local_port, process_runner};
+    use crate::process_tree::lists_listener;
+    use crate::{SshTunnel, host_keys, local_port, process_runner};
 
     #[tokio::test]
     async fn runner_captures_output_and_status() {
@@ -371,7 +406,7 @@ mod process_tests {
         command.args(["-c", "echo 'tunnel@127.0.0.1: Permission denied (publickey).' >&2; exit 255"]);
 
         let result = process
-            .start(command, port, Duration::from_secs(10), |stderr, status| {
+            .start(command, port, Duration::from_secs(10), |_| Ok(()), |stderr, status| {
                 SshTunnelError::classify(&stderr, status, "h")
             })
             .await;
@@ -387,19 +422,169 @@ mod process_tests {
     async fn forwarding_is_ready_once_the_port_is_bound_and_stops() {
         let process = ForwardingProcess::new();
         let port = local_port::reserve().unwrap();
-        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", &format!("/usr/bin/perl -e '{LISTENER}' {port} & wait")]);
+
+        process.start(command, port, Duration::from_secs(10), |_| Ok(()), exited).await.unwrap();
+
+        assert!(process.is_running());
+        assert_eq!(process.verify().await, Ok(()));
+        process.stop().await;
+        assert!(!process.is_running());
+        assert_eq!(process.verify().await, Err(SshTunnelError::Stopped));
+        assert_released(port).await;
+    }
+
+    /// Waits for the kernel to free the port, which may take a moment after the process that listened on it has ended.
+    async fn assert_released(port: u16) {
+        for _ in 0..100 {
+            if !local_port::is_in_use(port) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("port {port} is still in use");
+    }
+
+    /// Returns without checking anything where opening a port is forbidden, as in some sandboxes.
+    #[tokio::test]
+    async fn forwarding_refuses_a_port_another_process_holds() {
+        let Ok(port) = local_port::reserve() else {
+            eprintln!("skipped: local ports cannot be opened here");
+            return;
+        };
+        let process = ForwardingProcess::new();
+        let squatter = TcpListener::bind(("127.0.0.1", port)).unwrap();
         let mut command = Command::new("/bin/sleep");
         command.arg("30");
 
-        process
-            .start(command, port, Duration::from_secs(10), |stderr, status| SshTunnelError::Exited { status, details: stderr })
-            .await
-            .unwrap();
+        let result = process.start(command, port, Duration::from_secs(20), |_| Ok(()), exited).await;
 
-        assert!(process.is_running());
-        process.stop().await;
+        assert_eq!(result, Err(SshTunnelError::ListenerNotOwned { port }));
         assert!(!process.is_running());
-        drop(listener);
+        drop(squatter);
+    }
+
+    #[tokio::test]
+    async fn forwarding_passes_on_the_process_id_and_stops_when_that_fails() {
+        let process = ForwardingProcess::new();
+        let mut command = Command::new("/bin/sleep");
+        command.arg("30");
+        let mut launched = None;
+
+        let result = process
+            .start(
+                command,
+                UNUSED_PORT,
+                Duration::from_secs(10),
+                |id| {
+                    launched = Some(id);
+                    Err(std::io::Error::other("disk full"))
+                },
+                exited,
+            )
+            .await;
+
+        assert_eq!(result, Err(SshTunnelError::Io("disk full".into())));
+        assert!(!process.is_running());
+        assert!(!exists(launched.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn stopping_ends_processes_started_by_the_child() {
+        for ignores_termination in [false, true] {
+            let (mut child, grandchild) = spawn_with_grandchild(ignores_termination, "wait").await;
+            assert!(exists(grandchild));
+
+            child.terminate().await;
+
+            assert_gone(grandchild).await;
+            assert!(child.try_wait().unwrap().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_ends_processes_started_by_the_child() {
+        let (child, grandchild) = spawn_with_grandchild(true, "wait").await;
+
+        drop(child);
+
+        assert_gone(grandchild).await;
+    }
+
+    #[tokio::test]
+    async fn processes_left_behind_by_the_child_end_with_it() {
+        let (mut child, grandchild) = spawn_with_grandchild(true, "exit 4").await;
+
+        assert_eq!(process_runner::exit_code(child.wait().await.unwrap()), 4);
+
+        assert_gone(grandchild).await;
+    }
+
+    #[tokio::test]
+    async fn a_process_without_a_listener_owns_no_port() {
+        let (mut child, _) = spawn_with_grandchild(false, "wait").await;
+
+        assert!(!child.tree().owns_listener(UNUSED_PORT).await.unwrap());
+
+        child.terminate().await;
+    }
+
+    #[test]
+    fn reads_listeners_of_one_process_group_from_lsof() {
+        let output = "p410\ng400\nf7\nn127.0.0.1:40000\np500\ng500\nf3\nn127.0.0.1:40001\nf4\nn*:40002\n";
+
+        assert!(lists_listener(output, 400, 40000));
+        assert!(lists_listener(output, 500, 40001));
+        assert!(!lists_listener(output, 400, 40001));
+        assert!(!lists_listener(output, 500, 40000));
+        assert!(!lists_listener(output, 500, 40002));
+        assert!(!lists_listener(output, 400, 4000));
+        assert!(!lists_listener("", 400, 40000));
+        assert!(!lists_listener("p410\nn127.0.0.1:40000\n", 400, 40000));
+    }
+
+    const UNUSED_PORT: u16 = 1;
+
+    const LISTENER: &str = r#"use IO::Socket::INET; $s = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => $ARGV[0], Listen => 1, ReuseAddr => 1) or exit 7; sleep 30"#;
+
+    fn exited(details: String, status: i32) -> SshTunnelError {
+        SshTunnelError::Exited { status, details }
+    }
+
+    /// A shell that starts `sleep` in the background and then runs `ending`, with the process id of that `sleep`.
+    async fn spawn_with_grandchild(ignores_termination: bool, ending: &str) -> (process_runner::ManagedChild, u32) {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("pid");
+        let trap = if ignores_termination { "trap '' TERM; " } else { "" };
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", &format!("{trap}/bin/sleep 60 & echo $! > \"$0.new\"; mv \"$0.new\" \"$0\"; {ending}")])
+            .arg(&file)
+            .kill_on_drop(true);
+        let child = process_runner::spawn(&mut command).unwrap();
+        for _ in 0..200 {
+            if let Ok(contents) = std::fs::read_to_string(&file) {
+                return (child, contents.trim().parse().unwrap());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the shell did not report its background process");
+    }
+
+    fn exists(process_id: u32) -> bool {
+        let process = rustix::process::Pid::from_raw(i32::try_from(process_id).unwrap()).unwrap();
+        rustix::process::test_kill_process(process).is_ok()
+    }
+
+    async fn assert_gone(process_id: u32) {
+        for _ in 0..100 {
+            if !exists(process_id) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("process {process_id} is still there");
     }
 
     #[tokio::test]
@@ -410,7 +595,7 @@ mod process_tests {
         command.arg("30");
 
         let result = process
-            .start(command, port, Duration::from_millis(300), |stderr, status| SshTunnelError::Exited { status, details: stderr })
+            .start(command, port, Duration::from_millis(300), |_| Ok(()), exited)
             .await;
 
         assert_eq!(result, Err(SshTunnelError::TimedOut));
@@ -443,5 +628,74 @@ mod process_tests {
         assert_eq!(mode(&directory.join("askpass")), 0o700);
         drop(handoff);
         assert!(!directory.exists());
+    }
+
+    /// Runs `script` in a shell that stands in for ssh and may ask for the password, and returns what it printed.
+    async fn ask(handoff: &AskpassHandoff, script: &str, allowed: impl FnOnce(u32) -> u32) -> String {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]).stdout(std::process::Stdio::piped()).kill_on_drop(true);
+        handoff.apply(&mut command);
+        let child = {
+            let _guard = process_runner::spawn_lock();
+            command.spawn().unwrap()
+        };
+        let process_id = child.id().unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        handoff.allow(allowed(process_id)).unwrap();
+        String::from_utf8(child.wait_with_output().await.unwrap().stdout).unwrap()
+    }
+
+    #[tokio::test]
+    async fn askpass_answers_the_launched_process_once() {
+        let handoff = AskpassHandoff::new("pw").unwrap();
+
+        let printed =
+            ask(&handoff, r#""$SSH_ASKPASS" prompt; echo ":$?"; "$SSH_ASKPASS" prompt; echo ":$?""#, |id| id).await;
+
+        assert_eq!(printed, "pw:0\n:1\n");
+        assert!(!handoff.directory().join("secret").exists());
+    }
+
+    #[tokio::test]
+    async fn askpass_refuses_other_processes_and_keeps_the_password() {
+        for (script, allowed) in [
+            (r#""$SSH_ASKPASS" prompt; echo ":$?""#, Some(std::process::id())),
+            (r#"/bin/sh -c '"$SSH_ASKPASS" prompt; echo ":$?"'; true"#, None),
+        ] {
+            let handoff = AskpassHandoff::new("pw").unwrap();
+
+            let printed = ask(&handoff, script, |id| allowed.unwrap_or(id)).await;
+
+            assert_eq!(printed, ":1\n", "{script}");
+            assert_eq!(std::fs::read_to_string(handoff.directory().join("secret")).unwrap(), "pw");
+        }
+    }
+
+    /// A stand-in for `ssh-keygen` that knows `bastion` in every file and fails for `broken`.
+    fn fake_ssh_keygen(directory: &Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = directory.join("ssh-keygen");
+        let script = "#!/bin/sh\ncase \"$2\" in\nbastion) echo \"# Host $2 found: line 1 REVOKED\" ;;\nbroken) echo unreadable >&2; exit 255 ;;\n*) exit 1 ;;\nesac\n";
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn finds_hosts_that_already_have_a_key_on_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let keygen = fake_ssh_keygen(directory.path());
+        let file = directory.path().join("known_hosts");
+        std::fs::write(&file, "").unwrap();
+        let missing = directory.path().join("missing");
+        let names = |names: &[&str]| names.iter().map(|name| (*name).to_string()).collect::<Vec<_>>();
+
+        let files = [missing.clone(), file];
+        assert!(host_keys::is_on_record(&keygen, &names(&["alias", "bastion"]), &files).await.unwrap());
+        assert!(!host_keys::is_on_record(&keygen, &names(&["alias"]), &files).await.unwrap());
+        assert!(!host_keys::is_on_record(&keygen, &names(&["bastion"]), &[missing]).await.unwrap());
+        let failure = host_keys::is_on_record(&keygen, &names(&["broken"]), &files).await;
+        assert!(matches!(failure, Err(SshTunnelError::HostKeyProbeFailed { details }) if details.contains("unreadable")));
     }
 }

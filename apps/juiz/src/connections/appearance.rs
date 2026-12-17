@@ -1,7 +1,7 @@
 use std::fmt::{Display, Write as _};
 
 use juiz_core::TlsMode;
-use juiz_store::{ConnectionProfile, ConnectionTag, SafeMode, TagColor};
+use juiz_store::{ConnectionDraft, ConnectionProfile, ConnectionTag, SafeMode, TagColor, TunnelKind};
 use chrono::TimeZone;
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::{Input, InputState};
@@ -217,9 +217,23 @@ pub fn safe_mode_explanation(mode: SafeMode) -> SharedString {
 pub fn tls_title(mode: TlsMode) -> SharedString {
     tr(match mode {
         TlsMode::Disabled => "Off",
-        TlsMode::Required => "Required",
-        TlsMode::VerifyFull => "Required, verify certificate",
+        TlsMode::Required => "Encrypt only (server not verified)",
+        TlsMode::VerifyFull => "Encrypt and verify the server",
     })
+}
+
+/// The TLS mode of a saved connection, saying so when its traffic is readable on the network.
+pub fn tls_summary(profile: &ConnectionProfile) -> SharedString {
+    if profile.is_exposed() { tr("Off: traffic and password are not encrypted") } else { tls_title(profile.tls_mode) }
+}
+
+/// What a TLS mode leaves open on a direct connection to another computer, or `None` when it verifies the server.
+pub fn tls_caution(draft: &ConnectionDraft) -> Option<SharedString> {
+    if draft.is_exposed() {
+        return Some(tr("Not encrypted: the password and the data can be read on the network. Choose “Encrypt and verify the server”."));
+    }
+    (draft.tls_mode() == TlsMode::Required && draft.tunnel == TunnelKind::None)
+        .then(|| tr("Encrypted, but another server could pose as this one. Choose “Encrypt and verify the server” when its certificate can be checked."))
 }
 
 /// "Direct", "SSH bastion", "SSH (2 hops) bastion → jump-db" or "AWS SSM i-0123".

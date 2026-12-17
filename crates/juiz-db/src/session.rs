@@ -4,7 +4,7 @@ use bytes::Bytes;
 use juiz_core::{DatabaseError, DatabaseKind, ErrorKind, QueryEvent, QueryResult};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::{ApplyError, BatchError, CheckedStatement};
+use crate::{ApplyError, BatchError, CheckedStatement, RouteCheck};
 
 /// Rows are sent to readers in batches of this size.
 pub(crate) const ROW_BATCH: usize = 500;
@@ -93,6 +93,14 @@ impl Job {
 
 pub(crate) fn closed_error() -> DatabaseError {
     DatabaseError::new(ErrorKind::ConnectionFailed, "The connection is closed.")
+}
+
+/// Fails when `route` says the tunnel to the server is gone. Another program may hold its address by now.
+pub(crate) fn ensure_route(route: Option<&RouteCheck>) -> Result<(), DatabaseError> {
+    if route.is_none_or(|is_open| is_open()) {
+        return Ok(());
+    }
+    Err(DatabaseError::new(ErrorKind::ConnectionFailed, "The SSH or AWS tunnel stopped."))
 }
 
 fn copy_unsupported() -> DatabaseError {

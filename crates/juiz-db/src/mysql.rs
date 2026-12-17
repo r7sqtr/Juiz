@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use juiz_core::{
@@ -9,21 +10,25 @@ use mysql_async::prelude::Queryable;
 use mysql_async::{Column, Conn, DriverError, OptsBuilder, Row, SslOpts, Value};
 
 use crate::session::{self, EventSink, ROW_BATCH, Session};
-use crate::{BatchError, Bytes, Canceller as AnyCanceller, Connection, tls};
+use crate::{BatchError, Bytes, Canceller as AnyCanceller, Connection, RouteCheck, tls};
 
 /// The character set number MySQL reports for binary strings.
 const BINARY_CHARSET: u16 = 63;
 /// `ER_QUERY_INTERRUPTED`, sent when `KILL QUERY` stops a statement.
 const QUERY_INTERRUPTED: u16 = 1317;
 
-pub(crate) async fn connect(configuration: &ConnectionConfiguration) -> Result<Connection, DatabaseError> {
+pub(crate) async fn connect(
+    configuration: &ConnectionConfiguration,
+    route: Option<RouteCheck>,
+) -> Result<Connection, DatabaseError> {
+    session::ensure_route(route.as_ref())?;
     let mut conn = open_raw(configuration).await?;
     match identify(&mut conn, configuration).await {
         Ok((thread_id, version, sql_mode)) => {
             let dialect = SqlDialect::new(DatabaseKind::MySql, !sql_mode.to_uppercase().contains("NO_BACKSLASH_ESCAPES"));
             let is_mariadb = version.contains("MariaDB");
             let jobs = session::spawn(MySqlSession { conn: Some(conn) }, DatabaseKind::MySql);
-            let canceller = Canceller { configuration: configuration.clone(), thread_id };
+            let canceller = Canceller { configuration: configuration.clone(), thread_id, route };
             Ok(Connection::assemble(DatabaseKind::MySql, version, dialect, is_mariadb, jobs, AnyCanceller::MySql(canceller)))
         }
         Err(error) => {
@@ -65,7 +70,7 @@ async fn open_raw(configuration: &ConnectionConfiguration) -> Result<Conn, Datab
         .db_name(configuration.database.clone().filter(|database| !database.is_empty()))
         .prefer_socket(false)
         .client_found_rows(true)
-        .ssl_opts(ssl_options(configuration));
+        .ssl_opts(ssl_options(configuration).await?);
     match tokio::time::timeout(configuration.connect_timeout, Conn::new(options)).await {
         Ok(Ok(conn)) => Ok(conn),
         Ok(Err(error)) => Err(map_error(error)),
@@ -73,22 +78,30 @@ async fn open_raw(configuration: &ConnectionConfiguration) -> Result<Conn, Datab
     }
 }
 
-fn ssl_options(configuration: &ConnectionConfiguration) -> Option<SslOpts> {
+/// The server name is always given, because the driver would otherwise verify the certificate against the address it
+/// connects to, which is 127.0.0.1 for a tunnel.
+async fn ssl_options(configuration: &ConnectionConfiguration) -> Result<Option<SslOpts>, DatabaseError> {
     match configuration.tls_mode {
-        TlsMode::Disabled => None,
+        TlsMode::Disabled => Ok(None),
         TlsMode::Required => {
             tls::install_default_provider();
-            Some(SslOpts::default().with_danger_accept_invalid_certs(true).with_danger_skip_domain_validation(true))
+            Ok(Some(SslOpts::default().with_danger_accept_invalid_certs(true).with_danger_skip_domain_validation(true)))
         }
         TlsMode::VerifyFull => {
             tls::install_default_provider();
-            let roots = tls::native_roots().iter().map(|root| root.as_ref().into()).collect();
-            Some(
+            let extra_roots = tls::extra_roots(configuration).await?;
+            let roots = tls::native_roots()
+                .iter()
+                .map(|root| root.as_ref().into())
+                .chain(extra_roots.iter().map(|root| root.to_vec().into()))
+                .collect();
+            let server_name = configuration.tls_server_name.clone().unwrap_or_else(|| configuration.host.clone());
+            Ok(Some(
                 SslOpts::default()
                     .with_disable_built_in_roots(true)
                     .with_root_certs(roots)
-                    .with_danger_tls_hostname_override(configuration.tls_host_name().map(str::to_owned)),
-            )
+                    .with_danger_tls_hostname_override(Some(server_name)),
+            ))
         }
     }
 }
@@ -101,10 +114,12 @@ fn timed_out(timeout: Duration) -> DatabaseError {
 pub(crate) struct Canceller {
     configuration: ConnectionConfiguration,
     thread_id: u64,
+    route: Option<RouteCheck>,
 }
 
 impl Canceller {
     pub(crate) async fn cancel(&self) -> Result<(), DatabaseError> {
+        session::ensure_route(self.route.as_ref())?;
         let mut killer = open_raw(&self.configuration).await?;
         let outcome = killer.query_drop(format!("KILL QUERY {}", self.thread_id)).await.map_err(map_error);
         let _ = killer.disconnect().await;
@@ -191,6 +206,42 @@ impl Session for MySqlSession {
             None => Ok(()),
         }
     }
+}
+
+/// Has the server parse `sql` with `PREPARE`, which refuses more than one statement, without running it. A plain
+/// statement cannot be refused that way, because the driver always asks for `CLIENT_MULTI_STATEMENTS`.
+pub(crate) async fn ensure_single_statement(connection: &Connection, sql: &str) -> Result<(), DatabaseError> {
+    static NEXT_CHECK: AtomicU64 = AtomicU64::new(1);
+    let (prepare, clean_up) = single_statement_check(sql, NEXT_CHECK.fetch_add(1, Ordering::Relaxed));
+    let submit = |statements: Vec<String>| -> Vec<_> { statements.iter().map(|statement| connection.stream(statement, None)).collect() };
+    let (checks, clean_ups) = (submit(prepare), submit(clean_up));
+    let mut outcome = Ok(());
+    for mut events in checks {
+        while let Some(event) = events.recv().await {
+            if let (Ok(()), Err(error)) = (&outcome, event) {
+                outcome = Err(error);
+            }
+        }
+    }
+    for mut events in clean_ups {
+        while events.recv().await.is_some() {}
+    }
+    outcome
+}
+
+/// The statements that prepare `sql` under a name of its own, and those that remove it again. Text with a `\` goes
+/// through a variable written in hexadecimal, so that it arrives unchanged in every `sql_mode`.
+fn single_statement_check(sql: &str, number: u64) -> (Vec<String>, Vec<String>) {
+    let name = format!("juiz_check_{number}");
+    let deallocate = format!("DEALLOCATE PREPARE {name}");
+    if !sql.contains('\\') {
+        return (vec![format!("PREPARE {name} FROM '{}'", sql.replace('\'', "''"))], vec![deallocate]);
+    }
+    let hexadecimal: String = sql.bytes().map(|byte| format!("{byte:02X}")).collect();
+    (
+        vec![format!("SET @{name} = CONVERT(X'{hexadecimal}' USING utf8mb4)"), format!("PREPARE {name} FROM @{name}")],
+        vec![deallocate, format!("SET @{name} = NULL")],
+    )
 }
 
 fn cell_value(column: &Column, value: Value) -> CellValue {
@@ -323,7 +374,113 @@ pub(crate) fn map_error(error: mysql_async::Error) -> DatabaseError {
 
 #[cfg(test)]
 mod tests {
+    use juiz_core::{RowFilter, TablePageRequest, TableReference};
+    use tokio::sync::mpsc;
+
     use super::*;
+    use crate::session::Job;
+
+    /// A connection whose session fails every statement `fails` picks, and the statements it received.
+    fn scripted_connection(fails: fn(&str) -> bool) -> (Connection, tokio::task::JoinHandle<Vec<String>>) {
+        let (jobs, mut received) = mpsc::unbounded_channel();
+        let configuration = ConnectionConfiguration::new(DatabaseKind::MySql, "127.0.0.1", "u");
+        let canceller = AnyCanceller::MySql(Canceller { configuration, thread_id: 1, route: None });
+        let dialect = SqlDialect::new(DatabaseKind::MySql, true);
+        let connection = Connection::assemble(DatabaseKind::MySql, "8.4.0".into(), dialect, false, jobs, canceller);
+        let log = tokio::spawn(async move {
+            let mut log = Vec::new();
+            while let Some(job) = received.recv().await {
+                let Job::Run { sql, .. } = &job else { panic!("unexpected job") };
+                log.push(sql.clone());
+                if fails(sql) {
+                    job.reject();
+                }
+            }
+            log
+        });
+        (connection, log)
+    }
+
+    fn page_where(clause: &str) -> TablePageRequest {
+        TablePageRequest { filter: RowFilter::RawWhere(clause.into()), ..TablePageRequest::new(TableReference::new(None, "t")) }
+    }
+
+    #[tokio::test]
+    async fn runs_a_typed_filter_only_after_the_server_accepted_one_statement() {
+        let (connection, log) = scripted_connection(|_| false);
+        connection.fetch_page(&page_where("a = 'x'")).await.unwrap();
+        drop(connection);
+        let log = log.await.unwrap();
+        assert_eq!(log.len(), 3);
+        assert!(log[0].starts_with("PREPARE juiz_check_") && log[0].ends_with(" FROM 'SELECT * FROM `t` WHERE (a = ''x'') LIMIT 300 OFFSET 0'"), "{log:?}");
+        assert!(log[1].starts_with("DEALLOCATE PREPARE juiz_check_"));
+        assert_eq!(log[2], "SELECT * FROM `t` WHERE (a = 'x') LIMIT 300 OFFSET 0");
+
+        let (connection, log) = scripted_connection(|sql| sql.starts_with("PREPARE"));
+        assert_eq!(connection.fetch_page(&page_where("a = 1")).await.unwrap_err().message, "The connection is closed.");
+        assert_eq!(connection.count_rows(&TableReference::new(None, "t"), &RowFilter::RawWhere("a = 1".into())).await.unwrap_err().message, "The connection is closed.");
+        drop(connection);
+        let log = log.await.unwrap();
+        assert_eq!(log.len(), 4);
+        assert!(!log.iter().any(|sql| sql.starts_with("SELECT")), "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn refuses_a_typed_filter_that_leaves_its_place_without_asking_the_server() {
+        let (connection, log) = scripted_connection(|_| false);
+        for clause in ["1 = 1); SELECT (1", "1 = 1) OR (1 = 1", "1 /*! OR 1 */", "a = 'x", "1 -- x"] {
+            assert_eq!(connection.fetch_page(&page_where(clause)).await.unwrap_err().kind, ErrorKind::Server, "{clause}");
+            assert!(connection.count_rows(&TableReference::new(None, "t"), &RowFilter::RawWhere(clause.into())).await.is_err());
+        }
+        connection.fetch_page(&page_where("  ")).await.unwrap();
+        drop(connection);
+        assert_eq!(log.await.unwrap(), ["SELECT * FROM `t` LIMIT 300 OFFSET 0"]);
+    }
+
+    #[test]
+    fn prepares_text_with_backslashes_through_a_variable() {
+        assert_eq!(
+            single_statement_check(r"SELECT '\'", 7),
+            (
+                vec!["SET @juiz_check_7 = CONVERT(X'53454C45435420275C27' USING utf8mb4)".into(), "PREPARE juiz_check_7 FROM @juiz_check_7".into()],
+                vec!["DEALLOCATE PREPARE juiz_check_7".into(), "SET @juiz_check_7 = NULL".into()],
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn connecting_and_cancelling_fail_once_the_tunnel_is_gone() {
+        let route: RouteCheck = std::sync::Arc::new(|| false);
+        let configuration = ConnectionConfiguration::new(DatabaseKind::MySql, "127.0.0.1", "u");
+        let canceller = Canceller { configuration: configuration.clone(), thread_id: 1, route: Some(route.clone()) };
+
+        assert_eq!(canceller.cancel().await.unwrap_err().message, "The SSH or AWS tunnel stopped.");
+        assert_eq!(connect(&configuration, Some(route)).await.unwrap_err().message, "The SSH or AWS tunnel stopped.");
+    }
+
+    #[tokio::test]
+    async fn verifies_the_certificate_against_the_database_host_behind_a_tunnel() {
+        let mut configuration = ConnectionConfiguration::new(DatabaseKind::MySql, "127.0.0.1", "u");
+        configuration.tls_mode = TlsMode::VerifyFull;
+        for name in ["10.0.0.5", "fd00::5", "db.example.com"] {
+            configuration.tls_server_name = Some(name.into());
+            let options = ssl_options(&configuration).await.unwrap().unwrap();
+            assert_eq!(options.tls_hostname_override(), Some(name));
+            assert!(rustls::pki_types::ServerName::try_from(name).is_ok());
+            assert!(!options.accept_invalid_certs() && !options.skip_domain_validation());
+        }
+        configuration.tls_server_name = None;
+        assert_eq!(ssl_options(&configuration).await.unwrap().unwrap().tls_hostname_override(), Some("127.0.0.1"));
+    }
+
+    #[tokio::test]
+    async fn refuses_an_unreadable_ca_file() {
+        let mut configuration = ConnectionConfiguration::new(DatabaseKind::MySql, "db", "u");
+        configuration.tls_ca_file = Some("/nonexistent/juiz-ca.crt".into());
+        assert!(ssl_options(&configuration).await.unwrap().is_none());
+        configuration.tls_mode = TlsMode::VerifyFull;
+        assert!(ssl_options(&configuration).await.unwrap_err().message.contains("Could not read the CA certificate file"));
+    }
 
     #[test]
     fn maps_interrupted_queries_to_cancelled() {

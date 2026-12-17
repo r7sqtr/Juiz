@@ -61,6 +61,8 @@ const PATH_ENCODED: &AsciiSet = &CONTROLS
     .add(b'|')
     .add(b'}');
 
+const TLS_OPTIONS: [&str; 4] = ["sslmode", "ssl-mode", "ssl", "tls"];
+
 /// Why a pasted URL could not be read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParseError {
@@ -115,6 +117,10 @@ impl ConnectionUrl {
         }
     }
 
+    pub fn with_tls_mode(self, tls_mode: TlsMode) -> Self {
+        Self { tls_mode: Some(tls_mode), ..self }
+    }
+
     /// The scheme written for an engine: `postgresql`, `mysql` or `mariadb`.
     pub fn scheme_for(kind: DatabaseKind, is_maria_db: bool) -> &'static str {
         match kind {
@@ -136,7 +142,8 @@ impl ConnectionUrl {
         self.scheme == "mariadb"
     }
 
-    /// Reads a URL. The scheme decides the engine; `sslmode` (PostgreSQL) or `ssl-mode` (MySQL) sets TLS.
+    /// Reads a URL. The scheme decides the engine; `sslmode` (PostgreSQL) or `ssl-mode` (MySQL) sets TLS. A setting
+    /// that falls back to plain text, such as `prefer`, requires TLS here; one that is not known is an error.
     pub fn parse(text: &str) -> Result<Self, ParseError> {
         let url = Url::parse(text.trim())
             .map_err(|_| ParseError::new("This is not a URL. Paste one such as postgresql://user@host:5432/database."))?;
@@ -156,7 +163,11 @@ impl ConnectionUrl {
         let database = path.strip_prefix('/').unwrap_or(&path).to_string();
         let options: HashMap<String, String> =
             url.query_pairs().map(|(name, value)| (name.to_lowercase(), value.to_lowercase())).collect();
-        let tls_mode = options.get("sslmode").or_else(|| options.get("ssl-mode")).and_then(|mode| tls_mode(mode));
+        let tls_mode = TLS_OPTIONS
+            .iter()
+            .find_map(|name| options.get(*name))
+            .map(|value| tls_mode(value).ok_or_else(|| ParseError::new(&format!("The TLS setting \"{value}\" in the URL is not known."))))
+            .transpose()?;
         Ok(Self {
             scheme,
             username: decoded(url.username()),
@@ -194,6 +205,9 @@ impl fmt::Display for ConnectionUrl {
         if let Some(database) = self.database.as_deref().filter(|database| !database.is_empty()) {
             write!(formatter, "/{}", utf8_percent_encode(database, PATH_ENCODED))?;
         }
+        if let Some(option) = self.tls_mode.and_then(|mode| tls_option(self.kind(), mode)) {
+            write!(formatter, "?{option}")?;
+        }
         Ok(())
     }
 }
@@ -212,8 +226,18 @@ fn decoded(text: &str) -> String {
 fn tls_mode(sslmode: &str) -> Option<TlsMode> {
     match sslmode {
         "disable" | "disabled" | "false" => Some(TlsMode::Disabled),
-        "require" | "required" | "true" => Some(TlsMode::Required),
+        "require" | "required" | "true" | "prefer" | "preferred" | "allow" => Some(TlsMode::Required),
         "verify-full" | "verify_identity" | "verify-ca" | "verify_ca" => Some(TlsMode::VerifyFull),
         _ => None,
+    }
+}
+
+fn tls_option(kind: DatabaseKind, mode: TlsMode) -> Option<&'static str> {
+    match (kind, mode) {
+        (_, TlsMode::Disabled) => None,
+        (DatabaseKind::PostgreSql, TlsMode::Required) => Some("sslmode=require"),
+        (DatabaseKind::PostgreSql, TlsMode::VerifyFull) => Some("sslmode=verify-full"),
+        (DatabaseKind::MySql, TlsMode::Required) => Some("ssl-mode=REQUIRED"),
+        (DatabaseKind::MySql, TlsMode::VerifyFull) => Some("ssl-mode=VERIFY_IDENTITY"),
     }
 }

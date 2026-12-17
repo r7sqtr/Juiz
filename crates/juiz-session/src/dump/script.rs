@@ -45,6 +45,8 @@ pub(super) struct Splitter {
     line: u64,
     in_copy: bool,
     copy_data: Vec<u8>,
+    /// The most bytes one statement may have.
+    statement_limit: usize,
 }
 
 impl Splitter {
@@ -64,9 +66,15 @@ impl Splitter {
             line: 0,
             in_copy: false,
             copy_data: Vec::new(),
+            statement_limit: usize::MAX,
         };
         splitter.update_special();
         splitter
+    }
+
+    /// Fails at statements of more than `limit` bytes instead of collecting them.
+    pub(super) fn with_statement_limit(self, limit: usize) -> Self {
+        Self { statement_limit: limit, ..self }
     }
 
     /// Takes one line of the file, with its line ending, and appends what it completes to `items`.
@@ -87,8 +95,16 @@ impl Splitter {
         if self.statement.is_empty() && self.state == State::Normal && self.client_command(line, items)? {
             return Ok(());
         }
+        let first = items.len();
         self.scan(line, items);
-        Ok(())
+        let finished = items[first..].iter().find_map(|item| match item {
+            Item::Statement { sql, line } | Item::CopyStart { sql, line } if sql.len() > self.statement_limit => Some(*line),
+            _ => None,
+        });
+        match finished.or((self.statement.len() > self.statement_limit).then_some(self.statement_line)) {
+            Some(line) => Err(too_long("statement", line, self.statement_limit)),
+            None => Ok(()),
+        }
     }
 
     /// Ends the script, appending a last statement that has no delimiter.
@@ -397,6 +413,13 @@ impl Splitter {
     }
 }
 
+/// The error for a line or statement of the script that starts on `line` and has more than `limit` bytes.
+pub(super) fn too_long(part: &str, line: u64, limit: usize) -> DumpError {
+    const GIBIBYTE: usize = 1024 * 1024 * 1024;
+    let size = if limit.is_multiple_of(GIBIBYTE) { format!("{} GiB", limit / GIBIBYTE) } else { format!("{limit} bytes") };
+    DumpError::Io(format!("Line {line}: the {part} that starts here is longer than {size}, the most a restore can read. The file may be damaged or not a SQL script."))
+}
+
 /// `text` split at `separator` where it is not inside single or double quotes.
 fn split_outside_quotes(text: &str, separator: u8) -> Vec<&str> {
     let mut parts = Vec::new();
@@ -689,6 +712,19 @@ mod tests {
         assert_eq!(unterminated.last(), Some(&Item::CopyEnd));
         assert!(matches!(&split(DatabaseKind::PostgreSql, b"COPY t TO STDOUT;\n").unwrap()[0], Item::Statement { .. }));
         assert!(matches!(&split(DatabaseKind::PostgreSql, b"COPY t (\"from\", stdin) TO STDOUT;\n").unwrap()[0], Item::Statement { .. }));
+    }
+
+    #[test]
+    fn refuses_statements_longer_than_the_limit() {
+        let run = |script: &str| {
+            let mut splitter = Splitter::new(DatabaseKind::MySql, "shop", true).with_statement_limit(12);
+            let mut items = Vec::new();
+            script.split_inclusive('\n').try_for_each(|line| splitter.push_line(line.as_bytes(), &mut items))
+        };
+        assert_eq!(run("SELECT 1234;\nSELECT 1234;\n-- a long comment is dropped\nSELECT 1\n;\n"), Ok(()));
+        assert_eq!(run("SELECT 1;\nSELECT 123456;\n"), Err(too_long("statement", 2, 12)));
+        assert_eq!(run("SELECT 1;\n\nSELECT '\n;;;;\n;;;;\n"), Err(too_long("statement", 3, 12)));
+        assert!(too_long("line", 7, 1024 * 1024 * 1024).to_string().starts_with("Line 7: the line that starts here is longer than 1 GiB,"));
     }
 
     #[test]

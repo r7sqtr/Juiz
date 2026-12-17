@@ -21,16 +21,13 @@ macOS 向けのデータベースクライアントです。MySQL / MariaDB / Po
 
 ## インストール（リリース版）
 
-[Releases](../../releases) から `Juiz-<version>-macos-arm64.zip` を取得し、展開した `Juiz.app` を `/Applications` に移動します。
-
-配布ビルドは Apple の公証（notarization）を受けていないため、初回起動時に Gatekeeper にブロックされます。次のどちらかで開いてください。
-
-- 「システム設定 > プライバシーとセキュリティ」の「このまま開く」を押す
-- ターミナルで隔離属性を外す
+[Releases](../../releases) から `Juiz-<version>-macos-arm64.zip` を取得します。リリースに SHA-256 が載っている場合は、展開する前に一致を確かめてください。
 
 ```bash
-xattr -dr com.apple.quarantine /Applications/Juiz.app
+shasum -a 256 Juiz-<version>-macos-arm64.zip
 ```
+
+展開した `Juiz.app` を `/Applications` に移動します。配布ビルドは Apple の公証（notarization）を受けていないため、初回起動時に Gatekeeper にブロックされます。「システム設定 > プライバシーとセキュリティ」の「このまま開く」で開いてください。配布元を確かめられないファイルは開かず、ソースからビルドしてください。
 
 ## データの保存場所
 
@@ -40,7 +37,17 @@ xattr -dr com.apple.quarantine /Applications/Juiz.app
 | パスワード（DB / SSH） | macOS キーチェーン（サービス名 `local.juiz.app`） |
 | クラッシュログ | `~/Library/Logs/Juiz` |
 
+履歴とクエリタブには、実行・入力した SQL がそのまま残ります。`IDENTIFIED BY` や `PASSWORD` などに続くパスワードは `'***'` に置き換えて保存しますが、表のデータとして書いた値は残ります。接続を削除すると、その接続の履歴とクエリタブも消えます。
+
 旧名称 Cervus のデータ（`~/Library/Application Support/Cervus-GPUI` とキーチェーンのサービス `local.cervus.gpui`）が残っている場合は、初回起動時に Juiz の保存場所へ移します。
+
+## 接続の安全性
+
+- 他のコンピューターへ直接つなぐ新しい接続は、TLS でサーバー証明書を確認します。社内の認証局を使うサーバーは、接続設定で CA 証明書ファイルを指定してください。
+- 「暗号化のみ」はサーバーを確認しないため、なりすましを防げません。
+- セーフモードは誤操作を減らすためのもので、権限の代わりにはなりません。本番の DB には、DB 側で必要な権限だけを付けたユーザーで接続してください。
+
+脆弱性の連絡方法は [SECURITY.md](SECURITY.md) にあります。
 
 ## ソースからのビルド
 

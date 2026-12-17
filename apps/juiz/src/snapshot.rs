@@ -17,6 +17,9 @@ use crate::settings::{Appearance, Settings};
 use crate::workspace::{CenterView, Workspace};
 use crate::workspace_view::WorkspaceView;
 
+/// A saved connection to another computer without TLS. Nothing connects to it.
+const EXPOSED_CONNECTION: &str = "Unencrypted";
+
 /// Where to write the images, when snapshot mode is on.
 pub fn directory() -> Option<PathBuf> {
     std::env::var_os("JUIZ_SNAPSHOT").map(PathBuf::from)
@@ -43,10 +46,13 @@ pub fn prepare(directory: &PathBuf, cx: &mut App) {
     let _ = std::fs::create_dir_all(directory);
     let data = std::env::temp_dir().join(format!("juiz-snapshot-{}", std::process::id()));
     let passwords: Arc<dyn PasswordStore> = Arc::new(InMemoryPasswordStore::new());
+    let mut exposed = profile(EXPOSED_CONNECTION, DatabaseKind::MySql, 3306, TagColor::Red, true);
+    exposed.host = "db.example.com".into();
     let profiles = vec![
         profile("MySQL test", DatabaseKind::MySql, 33084, TagColor::Green, false),
         profile("PostgreSQL test", DatabaseKind::PostgreSql, 54318, TagColor::Blue, false),
         profile("MariaDB test", DatabaseKind::MySql, 33114, TagColor::Red, true),
+        exposed,
     ];
     let password = test_password();
     for profile in &profiles {
@@ -78,11 +84,24 @@ fn capture_all(step: &str, directory: &PathBuf, cx: &mut App) {
     }
 }
 
-fn close_windows_except_main_and_list(cx: &mut App) {
-    let mut keep: Vec<AnyWindowHandle> = cx.windows().into_iter().take(1).collect();
-    keep.extend(crate::shell::main_window_handle(cx));
+/// Draws the windows once so that opening dialogs start to move, waits until they have arrived, then captures.
+async fn capture(step: &str, directory: &PathBuf, cx: &mut AsyncApp) {
+    cx.update(|cx| {
+        for window in cx.windows() {
+            let _ = window.update(cx, |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+        }
+    });
+    cx.background_executor().timer(Duration::from_millis(700)).await;
+    cx.update(|cx| capture_all(step, directory, cx));
+}
+
+fn close_windows_except_main(cx: &mut App) {
+    let main = crate::shell::main_window_handle(cx);
     for window in cx.windows() {
-        if !keep.contains(&window) {
+        if Some(window) != main {
             let _ = window.update(cx, |_, window, _| window.remove_window());
         }
     }
@@ -120,12 +139,12 @@ async fn capture_screens(prefix: &str, directory: &PathBuf, cx: &mut AsyncApp) {
     let pause = |cx: &mut AsyncApp, millis| cx.background_executor().timer(Duration::from_millis(millis));
     let step = |name: &str| format!("{prefix}-{name}");
     pause(cx, 1200).await;
-    cx.update(|cx| capture_all(&step("01-connections"), directory, cx));
+    capture(&step("01-connections"), directory, cx).await;
 
     cx.update(crate::connections::new_connection);
     pause(cx, 1200).await;
-    cx.update(|cx| capture_all(&step("02-connection-form"), directory, cx));
-    cx.update(close_windows_except_main_and_list);
+    capture(&step("02-connection-form"), directory, cx).await;
+    cx.update(close_windows_except_main);
     pause(cx, 500).await;
 
     let Some((window, view, workspace)) = workspace_on_screen(cx) else {
@@ -134,23 +153,23 @@ async fn capture_screens(prefix: &str, directory: &PathBuf, cx: &mut AsyncApp) {
     };
     set_center(&workspace, CenterView::Table, false, cx);
     pause(cx, 1200).await;
-    cx.update(|cx| capture_all(&step("03-table"), directory, cx));
+    capture(&step("03-table"), directory, cx).await;
 
     let _ = cx.update(|cx| window.update(cx, |_, window, cx| window.dispatch_action(Box::new(ToggleInspector), cx)));
     pause(cx, 800).await;
-    cx.update(|cx| capture_all(&step("04-inspector"), directory, cx));
+    capture(&step("04-inspector"), directory, cx).await;
     let _ = cx.update(|cx| window.update(cx, |_, window, cx| window.dispatch_action(Box::new(ToggleInspector), cx)));
 
     set_center(&workspace, CenterView::Table, true, cx);
     pause(cx, 1500).await;
-    cx.update(|cx| capture_all(&step("05-structure"), directory, cx));
+    capture(&step("05-structure"), directory, cx).await;
     set_center(&workspace, CenterView::Table, false, cx);
 
     let name = cx.update(|cx| workspace.read(cx).opened_object().map(|object| object.name.clone())).unwrap_or_else(|| "dual".into());
     let sql = format!("SELECT *\nFROM {name}\nLIMIT 100;\n\nSELECT COUNT(*) FROM {name};");
     let _ = cx.update(|cx| window.update(cx, |_, window, cx| view.update(cx, |view, cx| view.run_sql(&sql, window, cx))));
     pause(cx, 3000).await;
-    cx.update(|cx| capture_all(&step("06-sql"), directory, cx));
+    capture(&step("06-sql"), directory, cx).await;
     set_center(&workspace, CenterView::Table, false, cx);
     pause(cx, 500).await;
 
@@ -158,7 +177,7 @@ async fn capture_screens(prefix: &str, directory: &PathBuf, cx: &mut AsyncApp) {
         let exporting = workspace.clone();
         let _ = cx.update(|cx| window.update(cx, |_, window, cx| crate::transfer::show_export(exporting, crate::transfer::ExportSource::Table(object), window, cx)));
         pause(cx, 2500).await;
-        cx.update(|cx| capture_all(&step("07-export"), directory, cx));
+        capture(&step("07-export"), directory, cx).await;
         close_dialogs(window, cx);
         pause(cx, 1000).await;
     }
@@ -166,26 +185,44 @@ async fn capture_screens(prefix: &str, directory: &PathBuf, cx: &mut AsyncApp) {
     let restoring = workspace.clone();
     let _ = cx.update(|cx| window.update(cx, |_, window, cx| crate::transfer::show_dump_restore(restoring, true, window, cx)));
     pause(cx, 3000).await;
-    cx.update(|cx| capture_all(&step("08-restore"), directory, cx));
+    capture(&step("08-restore"), directory, cx).await;
     close_dialogs(window, cx);
     pause(cx, 500).await;
 
     cx.update(crate::settings_window::show_settings);
     pause(cx, 1200).await;
-    cx.update(|cx| capture_all(&step("09-settings"), directory, cx));
-    cx.update(close_windows_except_main_and_list);
+    capture(&step("09-settings"), directory, cx).await;
+    cx.update(close_windows_except_main);
 
     let listing = workspace.clone();
     cx.update(|cx| crate::process_list::show(listing, cx));
     pause(cx, 2500).await;
-    cx.update(|cx| capture_all(&step("10-process-list"), directory, cx));
-    cx.update(close_windows_except_main_and_list);
+    capture(&step("10-process-list"), directory, cx).await;
+    cx.update(close_windows_except_main);
+    pause(cx, 500).await;
+
+    let saved = cx.update(|cx| AppState::get(cx).connection_store.load()).unwrap_or_default();
+    let Some(production) = saved.into_iter().find(|profile| profile.name == EXPOSED_CONNECTION) else {
+        eprintln!("snapshot: no connection named {EXPOSED_CONNECTION}");
+        return;
+    };
+    let statements: Vec<String> = (1..=40).map(|id| format!("UPDATE people SET name = 'name {id}', note = NULL WHERE id = {id}")).collect();
+    cx.update(|cx| crate::confirm::confirm_writes(&statements, &production, "juiz_test", window, cx).detach());
+    pause(cx, 1200).await;
+    capture(&step("11-confirm-writes"), directory, cx).await;
+    close_dialogs(window, cx);
+    pause(cx, 500).await;
+
+    cx.update(|cx| crate::connections::edit_connection(production.id, cx));
+    pause(cx, 1200).await;
+    capture(&step("12-exposed-connection"), directory, cx).await;
+    cx.update(close_windows_except_main);
     pause(cx, 500).await;
 }
 
 /// Connects to the first test connection, opens its first table, captures every screen in Juiz's light and dark
 /// themes, then in every other theme with the files named `<light|dark>-<theme>-<step>`, then in Juiz's light theme
-/// with the windows 80% opaque and blurred, named `light-translucent-<step>`, and quits.
+/// with the windows 80% opaque and blurred, named `light-translucent-<step>`, and quits. With `JUIZ_SNAPSHOT_QUICK` set, only Juiz's own two themes are captured.
 pub fn run(directory: PathBuf, cx: &mut App) {
     Settings::update(cx, |settings| settings.appearance = Appearance::Light);
     cx.spawn(async move |cx| {
@@ -209,6 +246,11 @@ pub fn run(directory: PathBuf, cx: &mut App) {
         capture_screens("light", &directory, cx).await;
         cx.update(|cx| Settings::update(cx, |settings| settings.appearance = Appearance::Dark));
         capture_screens("dark", &directory, cx).await;
+        if std::env::var_os("JUIZ_SNAPSHOT_QUICK").is_some() {
+            eprintln!("snapshot: done");
+            cx.update(|cx| cx.quit());
+            return;
+        }
         for theme in [false, true].into_iter().flat_map(crate::theme::themes).filter(|theme| theme.id != crate::theme::DEFAULT_THEME) {
             let mode = if theme.dark { "dark" } else { "light" };
             cx.update(|cx| {

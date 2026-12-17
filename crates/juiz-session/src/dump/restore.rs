@@ -2,7 +2,7 @@
 //! of INSERT and REPLACE statements to the server several to a request.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::ops::Range;
 use std::path::Path;
 
@@ -10,7 +10,7 @@ use juiz_core::{DatabaseError, DatabaseKind, ErrorKind};
 use juiz_db::{BatchError, Bytes, Connection};
 use tokio::sync::mpsc;
 
-use super::script::{Item, Splitter};
+use super::script::{Item, Splitter, too_long};
 use super::{CancelToken, DumpError, RestoreReport, TransferProgress, unless_cancelled};
 
 /// How many split statements and data blocks may wait to be run.
@@ -24,6 +24,9 @@ const BATCH_BYTES: usize = 1024 * 1024;
 const BATCH_STATEMENTS: usize = 1000;
 /// Room kept below the server's `max_allowed_packet` in a request holding several statements.
 const PACKET_MARGIN: usize = 4096;
+/// The most bytes a line or a statement of the file may have, as much as either server accepts in one request. It
+/// keeps a file without line ends or with an unclosed quote from filling the memory.
+const LONGEST: usize = 1024 * 1024 * 1024;
 
 pub(super) async fn run(connection: &Connection, database: &str, input: &Path, progress: &TransferProgress, cancel: &CancelToken) -> Result<RestoreReport, DumpError> {
     let size = std::fs::metadata(input)?.len();
@@ -31,10 +34,10 @@ pub(super) async fn run(connection: &Connection, database: &str, input: &Path, p
     progress.set_bytes(0);
     let file = File::open(input)?;
     let kind = connection.kind();
-    let splitter = Splitter::new(kind, database, connection.dialect().backslash_escapes);
+    let splitter = Splitter::new(kind, database, connection.dialect().backslash_escapes).with_statement_limit(LONGEST);
     let (sender, mut items) = mpsc::channel(QUEUE);
     let reading_progress = progress.clone();
-    let reader = tokio::task::spawn_blocking(move || read(file, splitter, sender, reading_progress));
+    let reader = tokio::task::spawn_blocking(move || read(file, splitter, LONGEST, sender, reading_progress));
 
     let transactional = kind == DatabaseKind::PostgreSql;
     let outcome = async {
@@ -184,16 +187,22 @@ fn first_word(sql: &[u8]) -> &[u8] {
 }
 
 /// Reads `file` line by line into `splitter` and sends what it splits off, until the file ends or the receiver
-/// goes away.
-fn read(file: File, mut splitter: Splitter, sender: mpsc::Sender<Result<Item, DumpError>>, progress: TransferProgress) {
+/// goes away. A line of more than `line_limit` bytes ends the reading with an error.
+fn read(file: impl Read, mut splitter: Splitter, line_limit: usize, sender: mpsc::Sender<Result<Item, DumpError>>, progress: TransferProgress) {
     let mut reader = BufReader::with_capacity(1024 * 1024, file);
     let mut line = Vec::with_capacity(64 * 1024);
     let mut items = Vec::new();
     let mut read = 0u64;
+    let mut number = 0u64;
     loop {
         line.clear();
-        match reader.read_until(b'\n', &mut line) {
+        number += 1;
+        match reader.by_ref().take((line_limit as u64).saturating_add(1)).read_until(b'\n', &mut line) {
             Ok(0) => break,
+            Ok(count) if count > line_limit => {
+                let _ = sender.blocking_send(Err(too_long("line", number, line_limit)));
+                return;
+            }
             Ok(count) => read += count as u64,
             Err(error) => {
                 let _ = sender.blocking_send(Err(error.into()));
@@ -337,7 +346,29 @@ fn preview(sql: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Batch, is_insert, preview};
+    use juiz_core::DatabaseKind;
+    use tokio::sync::mpsc;
+
+    use super::super::script::{Item, Splitter, too_long};
+    use super::super::{DumpError, TransferProgress};
+    use super::{Batch, is_insert, preview, read};
+
+    fn read_with_limits(script: &str, line: usize, statement: usize) -> Vec<Result<Item, DumpError>> {
+        let (sender, mut receiver) = mpsc::channel(64);
+        let splitter = Splitter::new(DatabaseKind::PostgreSql, "shop", false).with_statement_limit(statement);
+        read(script.as_bytes(), splitter, line, sender, TransferProgress::new());
+        std::iter::from_fn(|| receiver.blocking_recv()).collect()
+    }
+
+    #[test]
+    fn stops_at_lines_and_statements_longer_than_the_limits() {
+        let statement = |sql: &str, line: u64| Ok(Item::Statement { sql: sql.into(), line });
+        assert_eq!(read_with_limits("SELECT 1;\nSELECT 2;", 10, 9), [statement("SELECT 1", 1), statement("SELECT 2", 2)]);
+        assert_eq!(read_with_limits("SELECT 1;\nSELECT 2222;\nSELECT 3;\n", 10, 100), [statement("SELECT 1", 1), Err(too_long("line", 2, 10))]);
+        assert_eq!(read_with_limits("SELECT 1;\nSELECT\n 2,\n 3;\n", 10, 9), [statement("SELECT 1", 1), Err(too_long("statement", 2, 9))]);
+        let copied = read_with_limits("COPY t FROM stdin;\n1234567890123456789\n\\.\n", 19, 19);
+        assert_eq!(copied.last(), Some(&Err(too_long("line", 2, 19))));
+    }
 
     #[test]
     fn previews_statements_on_one_short_line() {

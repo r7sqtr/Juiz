@@ -9,6 +9,7 @@ mod forwarding;
 pub mod host_keys;
 mod local_port;
 mod process_runner;
+mod process_tree;
 pub mod ssh_command;
 pub mod ssm_command;
 mod system_command;

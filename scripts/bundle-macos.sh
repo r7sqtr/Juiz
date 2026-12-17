@@ -8,9 +8,9 @@ TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 
 cd "$ROOT"
 if [[ "$PROFILE" == release ]]; then
-  RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=~" cargo build --release -p juiz ${CARGO_FLAGS:-}
+  RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=~" cargo build --locked --release -p juiz ${CARGO_FLAGS:-}
 else
-  cargo build -p juiz ${CARGO_FLAGS:-}
+  cargo build --locked -p juiz ${CARGO_FLAGS:-}
 fi
 
 rm -rf "$APP"

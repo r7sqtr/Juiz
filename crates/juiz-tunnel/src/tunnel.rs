@@ -21,6 +21,9 @@ pub trait PortForwarder: Send + Sync {
     fn stop(&self) -> ForwarderFuture<'_, ()>;
     /// Whether the forwarding process is still running.
     fn is_running(&self) -> bool;
+    /// Checks that forwarding is still running and that its local port is served by the forwarding process rather
+    /// than by another program. Call it before sending a password to the port.
+    fn verify(&self) -> ForwarderFuture<'_, Result<(), SshTunnelError>>;
 }
 
 /// A local port forward through the system ssh client, alive until [`SshTunnel::stop`] is called or the
@@ -80,6 +83,7 @@ impl SshTunnel {
         if let Some(port) = self.local_port()
             && self.process.is_running()
         {
+            self.process.verify().await?;
             return Ok(port);
         }
         match self.launch().await {
@@ -92,13 +96,18 @@ impl SshTunnel {
         self.process.is_running()
     }
 
+    /// Checks that the tunnel is still running and that its local port is served by the tunnel's own processes.
+    pub async fn verify(&self) -> Result<(), SshTunnelError> {
+        self.process.verify().await
+    }
+
     pub async fn stop(&self) {
         self.set_local_port(None);
         self.process.stop().await;
     }
 
     async fn launch(&self) -> Result<u16, SshTunnelError> {
-        system_command::check_supported(&self.endpoint)?;
+        system_command::check_supported(&self.endpoint, &self.options.executable)?;
         let password = self.password.as_deref().unwrap_or_default();
         if self.endpoint.uses_password && password.is_empty() {
             return Err(SshTunnelError::InvalidSetting("this SSH host uses a password, but none is saved".to_string()));
@@ -117,7 +126,13 @@ impl SshTunnel {
         let timeout = self.options.connect_timeout.saturating_mul(hops) + Duration::from_secs(5);
         let host = self.endpoint.host.clone();
         self.process
-            .start(command, port, timeout, move |stderr, status| SshTunnelError::classify(&stderr, status, &host))
+            .start(
+                command,
+                port,
+                timeout,
+                |id| handoff.as_ref().map_or(Ok(()), |handoff| handoff.allow(id)),
+                move |stderr, status| SshTunnelError::classify(&stderr, status, &host),
+            )
             .await?;
         drop(handoff);
         self.set_local_port(Some(port));
@@ -140,6 +155,10 @@ impl PortForwarder for SshTunnel {
 
     fn is_running(&self) -> bool {
         SshTunnel::is_running(self)
+    }
+
+    fn verify(&self) -> ForwarderFuture<'_, Result<(), SshTunnelError>> {
+        Box::pin(SshTunnel::verify(self))
     }
 }
 
@@ -189,6 +208,7 @@ impl SsmTunnel {
         if let Some(port) = self.local_port()
             && self.process.is_running()
         {
+            self.process.verify().await?;
             return Ok(port);
         }
         let Some(aws) = aws_command_line::locate() else {
@@ -202,7 +222,13 @@ impl SsmTunnel {
         let mut command = Command::new(aws);
         command.args(&arguments).env("PATH", aws_command_line::search_path());
         self.process
-            .start(command, port, SSM_START_TIMEOUT, |stderr, status| SshTunnelError::Exited { status, details: stderr })
+            .start(
+                command,
+                port,
+                SSM_START_TIMEOUT,
+                |_| Ok(()),
+                |stderr, status| SshTunnelError::Exited { status, details: stderr },
+            )
             .await?;
         self.set_local_port(Some(port));
         Ok(port)
@@ -210,6 +236,11 @@ impl SsmTunnel {
 
     pub fn is_running(&self) -> bool {
         self.process.is_running()
+    }
+
+    /// Checks that the tunnel is still running and that its local port is served by the tunnel's own processes.
+    pub async fn verify(&self) -> Result<(), SshTunnelError> {
+        self.process.verify().await
     }
 
     pub async fn stop(&self) {
@@ -233,5 +264,9 @@ impl PortForwarder for SsmTunnel {
 
     fn is_running(&self) -> bool {
         SsmTunnel::is_running(self)
+    }
+
+    fn verify(&self) -> ForwarderFuture<'_, Result<(), SshTunnelError>> {
+        Box::pin(SsmTunnel::verify(self))
     }
 }

@@ -23,16 +23,8 @@ const PRODUCTION_BAND_HEIGHT: f32 = 3.;
 const SQL_LINES: usize = 3;
 const LIST_OVERDRAW: f32 = 200.;
 
-/// The local time zone's offset from UTC, read once from `date +%z`; UTC when it cannot be read.
-static UTC_OFFSET: LazyLock<i64> = LazyLock::new(|| {
-    std::process::Command::new("date")
-        .arg("+%z")
-        .output()
-        .ok()
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .and_then(|text| logic::parse_utc_offset(&text))
-        .unwrap_or(0)
-});
+/// The local time zone's offset from UTC, in seconds.
+static UTC_OFFSET: LazyLock<i64> = LazyLock::new(|| i64::from(chrono::Local::now().offset().local_minus_utc()));
 
 /// Opens the statements run on the workspace's connection, newest first, over `window`. Insert into Editor
 /// appends the chosen statement to `editor`. ↑ and ↓ choose a statement, Return inserts it and Escape closes the

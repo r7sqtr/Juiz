@@ -1,9 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use juiz_core::CellValue;
 use juiz_core::change_set::EditedValue;
-use juiz_core::json_document::JsonNode;
+use juiz_core::json_document::{JsonNode, pretty_text};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
@@ -42,6 +42,12 @@ impl InspectedField {
         }
         looks_like_json(&self.value, &self.type_name)
     }
+}
+
+/// A JSON value laid out for reading, by its field's index. `None` when the field does not hold JSON.
+fn formatted_json(field: &InspectedField) -> Option<(usize, SharedString)> {
+    let text = field.value.text().filter(|_| field.can_show_json())?;
+    Some((field.index, pretty_text(&text).into_owned().into()))
 }
 
 fn is_json_type(type_name: &str) -> bool {
@@ -85,6 +91,7 @@ pub enum InspectorEvent {
 /// The inspector: every column of the selected row, with long values shown in full.
 pub struct InspectorView {
     content: Option<InspectorContent>,
+    formatted_json: HashMap<usize, SharedString>,
     scroll: ScrollHandle,
     is_production: bool,
 }
@@ -93,7 +100,7 @@ impl EventEmitter<InspectorEvent> for InspectorView {}
 
 impl InspectorView {
     pub fn new(_: &mut Window, _: &mut Context<Self>) -> Self {
-        Self { content: None, scroll: ScrollHandle::new(), is_production: false }
+        Self { content: None, formatted_json: HashMap::new(), scroll: ScrollHandle::new(), is_production: false }
     }
 
     /// Whether the workspace's connection is production, which puts the production band on the JSON viewer.
@@ -104,6 +111,7 @@ impl InspectorView {
     /// Shows a row, or the empty state for `None`.
     pub fn set_content(&mut self, content: Option<InspectorContent>, cx: &mut Context<Self>) {
         if self.content != content {
+            self.formatted_json = content.iter().flat_map(|content| &content.fields).filter_map(formatted_json).collect();
             self.content = content;
             cx.notify();
         }
@@ -123,13 +131,13 @@ impl InspectorView {
         });
     }
 
-    fn value_element(field: &InspectedField, cx: &App) -> AnyElement {
+    fn value_element(&self, field: &InspectedField, cx: &App) -> AnyElement {
         let colors = palette(cx);
         match &field.value {
             CellValue::Null => div().text_size(px(12.)).italic().text_color(colors.secondary).child("NULL").into_any_element(),
             CellValue::Text(text) if text.is_empty() => div().text_size(px(12.)).text_color(colors.secondary).child(tr("(empty)")).into_any_element(),
             CellValue::Text(text) if field.can_show_json() => {
-                let shown = JsonNode::parse(text).map(|node| node.pretty_printed()).unwrap_or_else(|_| text.clone());
+                let shown = self.formatted_json.get(&field.index).cloned().unwrap_or_else(|| text.clone().into());
                 div().text_size(px(12.)).line_height(px(16.)).font_family(CODE_FONT).whitespace_normal().child(shown).into_any_element()
             }
             CellValue::Text(text) => div().text_size(px(12.)).line_height(px(16.)).whitespace_normal().child(text.clone()).into_any_element(),
@@ -183,7 +191,7 @@ impl Render for InspectorView {
                             .child(field.name.clone())
                             .when(!type_name.is_empty(), |name| name.tooltip(move |window, cx| Tooltip::new(type_name.clone()).build(window, cx))),
                     )
-                    .child(Self::value_element(field, cx))
+                    .child(self.value_element(field, cx))
                     .context_menu(move |menu, _, _| {
                         let mut menu = menu;
                         if menu_field.is_editable {

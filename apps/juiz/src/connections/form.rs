@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use super::appearance::{
     FIELD_HEIGHT, SMALL_TEXT, TEXT, default_button, engine_mark, engine_with_version, form_field, help_text, menu_entry, push_button, route, safe_mode_explanation, safe_mode_title, segmented,
-    separator, tag_color_title, tag_label, text_width, tls_title,
+    separator, tag_color_title, tag_label, text_width, tls_caution, tls_title,
 };
 use super::draft_edit::{Engine, HopAuth, HopAuths, ValidationText, abbreviated_path, apply_url, ssh_config_aliases};
 use super::library::ConnectionLibrary;
@@ -90,6 +90,7 @@ pub struct ConnectionForm {
     user: Entity<InputState>,
     password: Entity<InputState>,
     database: Entity<InputState>,
+    tls_ca_file: Entity<InputState>,
     tag: Entity<InputState>,
     notes: Entity<TextareaState>,
     ssh_password: Entity<InputState>,
@@ -155,6 +156,7 @@ impl ConnectionForm {
         let user = new_input(&draft.username, "".into(), false, window, cx);
         let password = new_input(&draft.password, tr("Keychain"), true, window, cx);
         let database = new_input(&draft.database, tr("Optional"), false, window, cx);
+        let tls_ca_file = new_input(&draft.tls_ca_file, tr("Only the system's certificates"), false, window, cx);
         let tag = new_input(&draft.tag_name, tr("None"), false, window, cx);
         let ssh_password = new_input(&draft.ssh_password, tr("Keychain"), true, window, cx);
         let ssm_target = new_input(&draft.ssm_target, "i-0123456789abcdef0".into(), false, window, cx);
@@ -170,6 +172,7 @@ impl ConnectionForm {
             bind(&user, |this, value| this.draft.username = value, window, cx),
             bind(&password, |this, value| this.draft.password = value, window, cx),
             bind(&database, |this, value| this.draft.database = value, window, cx),
+            bind(&tls_ca_file, |this, value| this.draft.tls_ca_file = value, window, cx),
             bind(&tag, |this, value| this.draft.tag_name = value, window, cx),
             bind(&ssh_password, |this, value| this.draft.ssh_password = value, window, cx),
             bind(&ssm_target, |this, value| this.draft.ssm_target = value, window, cx),
@@ -205,6 +208,7 @@ impl ConnectionForm {
             user,
             password,
             database,
+            tls_ca_file,
             tag,
             notes,
             ssh_password,
@@ -625,7 +629,7 @@ impl ConnectionForm {
         let colors = palette(cx);
         let engine = Engine::of(&self.draft);
         let engines = Engine::ALL.iter().map(|engine| (*engine, SharedString::from(engine.title()))).collect();
-        let tls = self.draft.tls_mode;
+        let tls = self.draft.tls_mode();
         let form = cx.entity().downgrade();
         let tls_button = push_button("tls")
             .h(FIELD_HEIGHT)
@@ -641,7 +645,7 @@ impl ConnectionForm {
                     let target = form.clone();
                     menu = menu.item(menu_entry(tls_title(mode)).checked(mode == tls).on_click(move |_, _, cx| {
                         let _ = target.update(cx, |this, cx| {
-                            this.draft.tls_mode = mode;
+                            this.draft.set_tls_mode(mode);
                             cx.notify();
                         });
                     }));
@@ -658,6 +662,8 @@ impl ConnectionForm {
             .child(div().flex().items_start().gap(px(10.)).child(self.field(tr("Host"), self.input(&self.host, cx), cx)).child(div().w(px(86.)).flex_none().child(self.field(tr("Port"), self.input(&self.port, cx), cx))))
             .child(div().flex().items_start().gap(px(10.)).child(self.field(tr("User"), self.input(&self.user, cx), cx)).child(self.field(tr("Password"), self.input(&self.password, cx).mask_toggle(), cx)))
             .child(div().flex().items_start().gap(px(10.)).child(self.field(tr("Database"), self.input(&self.database, cx), cx)).child(self.field("TLS".into(), tls_button, cx)))
+            .when(tls == TlsMode::VerifyFull, |server| server.child(div().flex().items_start().child(self.field(tr("CA certificate file"), self.input(&self.tls_ca_file, cx), cx))))
+            .when_some(tls_caution(&self.draft), |server, caution| server.child(div().text_size(SMALL_TEXT).text_color(colors.warning_text).child(caution)))
             .child(
                 div()
                     .flex()

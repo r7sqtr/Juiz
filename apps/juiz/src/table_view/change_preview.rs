@@ -119,7 +119,7 @@ pub(super) fn open_review(
     let preview = Rc::new(preview);
     let requires_name = preview.requires_name();
     let state = cx.new(|cx| {
-        let sql_text = SharedString::from(preview.sql.clone());
+        let sql_text = SharedString::from(crate::confirm::visible_characters(&preview.sql).into_owned());
         let sql = cx.new(|cx| EditorState::new(window, cx).language("sql").soft_wrap(false).line_number(false).default_value(sql_text));
         let name = requires_name.then(|| cx.new(|cx| InputState::new(window, cx).placeholder(preview.database.clone())));
         let subscriptions = name

@@ -1,10 +1,11 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use juiz_core::exporter::{ExportFormat, ExportOptions, ResultExporter};
-use juiz_core::{CellValue, DatabaseError, QueryEvent, ResultColumn, SchemaObject, SqlDialect, TablePageRequest, TableReference};
+use juiz_core::{CellValue, DatabaseError, QueryEvent, ResultColumn, RowFilter, SchemaObject, SqlDialect, TablePageRequest, TableReference};
 use juiz_db::Connection;
+use juiz_session::dump::PendingFile;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -101,24 +102,8 @@ fn insert_table(typed: &str, source: Option<&TableReference>) -> TableReference 
 /// Rows handed to the writer off the UI thread.
 enum ExportRows {
     Loaded { columns: Vec<ResultColumn>, rows: Arc<Vec<Vec<CellValue>>> },
-    Streamed { connection: Connection, sql: String },
-}
-
-/// Creates or replaces `path` as a file only the user can read and write.
-async fn create_private_file(path: &Path) -> std::io::Result<tokio::fs::File> {
-    let mut options = tokio::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        options.mode(0o600);
-    }
-    let file = options.open(path).await?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await?;
-    }
-    Ok(file)
+    /// `filter` is the one in `sql`, checked before it runs.
+    Streamed { connection: Connection, sql: String, filter: RowFilter },
 }
 
 async fn write_text<W: AsyncWrite + Unpin>(writer: &mut W, text: &str) -> Result<(), TransferError> {
@@ -191,32 +176,27 @@ async fn write_streamed<W: AsyncWrite + Unpin>(
     Ok(exporter.row_count())
 }
 
-/// Writes `rows` to `path` and returns how many were written. A failed or stopped export leaves no file.
-/// Stopping a streamed export also stops the query on the server.
+/// Writes `rows` to `path`, readable only by the user, and returns how many were written. A failed or stopped export
+/// leaves no file, and one already at `path` as it was. Stopping a streamed export also stops the query on the server.
 async fn export_to_file(path: PathBuf, rows: ExportRows, options: ExportOptions, dialect: SqlDialect, written: Arc<AtomicUsize>, stop: StopSignal) -> Result<usize, TransferError> {
-    let file = create_private_file(&path).await?;
-    let mut writer = BufWriter::new(file);
-    let mut outcome = match rows {
-        ExportRows::Loaded { columns, rows } => write_loaded(&mut writer, ResultExporter::new(columns, options, dialect), &rows, &written, &stop).await,
-        ExportRows::Streamed { connection, sql } => {
+    let file = PendingFile::create(&path)?;
+    let mut writer = BufWriter::new(tokio::fs::File::from_std(file.writer()?));
+    let count = match rows {
+        ExportRows::Loaded { columns, rows } => write_loaded(&mut writer, ResultExporter::new(columns, options, dialect), &rows, &written, &stop).await?,
+        ExportRows::Streamed { connection, sql, filter } => {
+            connection.check_filtered_sql(&sql, &filter).await?;
             let events = connection.stream(&sql, None);
             let outcome = write_streamed(&mut writer, events, &options, dialect, &written, &stop).await;
             if outcome == Err(TransferError::Stopped) {
                 let _ = connection.cancel_current_query().await;
             }
-            outcome
+            outcome?
         }
     };
-    if outcome.is_ok()
-        && let Err(error) = writer.flush().await
-    {
-        outcome = Err(error.into());
-    }
+    writer.flush().await?;
     drop(writer);
-    if outcome.is_err() {
-        let _ = tokio::fs::remove_file(&path).await;
-    }
-    outcome
+    tokio::task::spawn_blocking(move || file.commit()).await.unwrap_or_else(|error| Err(error.into()))?;
+    Ok(count)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,7 +247,7 @@ impl ExportSheet {
         if !self.phase.is_setup() {
             return;
         }
-        let suggested = format!("{}.{}", self.source.name(), self.options.format.file_extension());
+        let suggested = format!("{}.{}", super::plain_file_name(&self.source.name()), self.options.format.file_extension());
         let answer = cx.prompt_for_new_path(&default_directory(cx), Some(&suggested));
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(path))) = answer.await {
@@ -293,7 +273,7 @@ impl ExportSheet {
         }
         let rows = match (&self.source, self.scope) {
             (SheetSource::Table { page: Some((columns, rows)), .. }, Scope::Page) => ExportRows::Loaded { columns: columns.clone(), rows: rows.clone() },
-            (SheetSource::Table { request, .. }, _) => ExportRows::Streamed { connection, sql: dialect.select_all(request) },
+            (SheetSource::Table { request, .. }, _) => ExportRows::Streamed { connection, sql: dialect.select_all(request), filter: request.filter.clone() },
             (SheetSource::Rows { columns, rows, .. }, _) => ExportRows::Loaded { columns: columns.clone(), rows: rows.clone() },
         };
         let stop = StopSignal::default();
@@ -356,11 +336,19 @@ impl ExportSheet {
                     tr("NULL as"),
                     sheet_choice("export-null", null_text, null_choices, !setup, |this: &mut Self, text: &'static str, _| this.options.null_text = text.to_string(), cx),
                 ));
+                rows.push(grouped_row(
+                    tr("Keep formulas as text (adds ' in front)"),
+                    grouped_switch("export-formulas", self.options.escape_formulas, !setup, cx.listener(|this, checked: &bool, _, cx| {
+                        this.options.escape_formulas = *checked;
+                        cx.notify();
+                    }), cx),
+                ));
                 if self.options.format == ExportFormat::Csv {
                     rows.push(grouped_row(
                         tr("For Excel (UTF-8 with byte order mark)"),
                         grouped_switch("export-bom", self.options.byte_order_mark, !setup, cx.listener(|this, checked: &bool, _, cx| {
                             this.options.byte_order_mark = *checked;
+                            this.options.escape_formulas = *checked;
                             cx.notify();
                         }), cx),
                     ));
@@ -545,6 +533,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stopped_export_keeps_the_file_that_was_there() {
+        let folder = std::env::temp_dir().join(format!("juiz-transfer-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("rows.csv");
+        std::fs::write(&path, "yesterday").unwrap();
+        let stop = StopSignal::default();
+        stop.stop();
+        let rows = ExportRows::Loaded { columns: vec![ResultColumn::new("n", "INT")], rows: Arc::new(vec![vec![text("1")]]) };
+
+        let outcome = export_to_file(path.clone(), rows, ExportOptions::new(ExportFormat::Csv), mysql(), Arc::new(AtomicUsize::new(0)), stop).await;
+
+        assert_eq!(outcome, Err(TransferError::Stopped));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "yesterday");
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[tokio::test]
     async fn writes_streamed_batches_as_they_arrive() {
         let (sender, receiver) = mpsc::channel(8);
         sender.send(Ok(QueryEvent::Columns(vec![ResultColumn::new("id", "INT"), ResultColumn::new("name", "TEXT")]))).await.unwrap();
@@ -620,7 +626,7 @@ mod tests {
             let sql = connection.dialect().select_all(&request);
             let path = temp_path("numbers.csv");
 
-            let count = export_to_file(path.clone(), ExportRows::Streamed { connection: connection.clone(), sql }, ExportOptions::new(ExportFormat::Csv), connection.dialect(), Arc::new(AtomicUsize::new(0)), StopSignal::default())
+            let count = export_to_file(path.clone(), ExportRows::Streamed { connection: connection.clone(), sql, filter: request.filter.clone() }, ExportOptions::new(ExportFormat::Csv), connection.dialect(), Arc::new(AtomicUsize::new(0)), StopSignal::default())
                 .await
                 .unwrap_or_else(|error| panic!("port {port}: {error:?}"));
 

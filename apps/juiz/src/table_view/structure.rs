@@ -233,7 +233,7 @@ impl StructureView {
             sql: statements.iter().map(|statement| format!("{statement};")).collect::<Vec<_>>().join("\n"),
             commit_title: "RUN".into(),
             profile: workspace.profile().clone(),
-            database: workspace.database_name(),
+            database: workspace.confirmation_name(),
             safe_mode: workspace.safe_mode(),
         };
         let running = self.workspace.clone();

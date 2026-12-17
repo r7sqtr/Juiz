@@ -1,4 +1,17 @@
+use std::borrow::Cow;
 use std::fmt;
+
+/// Indented text may be this much longer than eight times the text without whitespace.
+const PRETTY_ALLOWANCE: usize = 1024 * 1024;
+
+/// `text` indented like [`JsonNode::pretty_printed`], or as it is when it is not JSON or when it is nested so deeply
+/// that indenting would make it many times longer.
+pub fn pretty_text(text: &str) -> Cow<'_, str> {
+    match JsonNode::parse(text).ok().and_then(|node| node.indented(node.compact().len())) {
+        Some(indented) => Cow::Owned(indented),
+        None => Cow::Borrowed(text),
+    }
+}
 
 /// A parsed JSON value that keeps object keys in their original order and numbers exactly as written.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,18 +37,25 @@ impl JsonNode {
         Ok(value)
     }
 
-    /// Indented with two spaces, one member or element per line.
+    /// Indented with two spaces, one member or element per line. A value nested so deeply that this would make it
+    /// many times longer is written like [`JsonNode::compact`] instead; see [`pretty_text`] to keep its own text.
     pub fn pretty_printed(&self) -> String {
-        let mut output = String::new();
-        self.write(&mut output, 0, true);
-        output
+        let compact = self.compact();
+        self.indented(compact.len()).unwrap_or(compact)
     }
 
     /// Without any whitespace.
     pub fn compact(&self) -> String {
         let mut output = String::new();
-        self.write(&mut output, 0, false);
+        self.write(&mut output, 0, false, usize::MAX);
         output
+    }
+
+    /// The indented text, or `None` when it would be far longer than the `compact_length` bytes of the compact one.
+    fn indented(&self, compact_length: usize) -> Option<String> {
+        let mut output = String::new();
+        let limit = compact_length.saturating_mul(8).saturating_add(PRETTY_ALLOWANCE);
+        self.write(&mut output, 0, true, limit).then_some(output)
     }
 
     /// Children for an outline view: object members are labelled with their key, array elements with their index.
@@ -59,7 +79,8 @@ impl JsonNode {
         }
     }
 
-    fn write(&self, output: &mut String, indent: usize, pretty: bool) {
+    /// Appends the value to `output`. Stops and returns false once `output` is longer than `limit`.
+    fn write(&self, output: &mut String, indent: usize, pretty: bool, limit: usize) -> bool {
         let newline = if pretty { "\n" } else { "" };
         let padding = if pretty { "  ".repeat(indent + 1) } else { String::new() };
         let closing_padding = if pretty { "  ".repeat(indent) } else { String::new() };
@@ -67,7 +88,7 @@ impl JsonNode {
             JsonNode::Object(members) => {
                 if members.is_empty() {
                     output.push_str("{}");
-                    return;
+                    return true;
                 }
                 output.push('{');
                 output.push_str(newline);
@@ -75,7 +96,9 @@ impl JsonNode {
                     output.push_str(&padding);
                     output.push_str(&quoted(key));
                     output.push_str(if pretty { ": " } else { ":" });
-                    value.write(output, indent + 1, pretty);
+                    if !value.write(output, indent + 1, pretty, limit) || output.len() > limit {
+                        return false;
+                    }
                     if offset < members.len() - 1 {
                         output.push(',');
                     }
@@ -87,13 +110,15 @@ impl JsonNode {
             JsonNode::Array(elements) => {
                 if elements.is_empty() {
                     output.push_str("[]");
-                    return;
+                    return true;
                 }
                 output.push('[');
                 output.push_str(newline);
                 for (offset, element) in elements.iter().enumerate() {
                     output.push_str(&padding);
-                    element.write(output, indent + 1, pretty);
+                    if !element.write(output, indent + 1, pretty, limit) || output.len() > limit {
+                        return false;
+                    }
                     if offset < elements.len() - 1 {
                         output.push(',');
                     }
@@ -104,6 +129,7 @@ impl JsonNode {
             }
             _ => output.push_str(&self.summary()),
         }
+        true
     }
 }
 
@@ -416,6 +442,19 @@ mod tests {
         assert!(JsonNode::parse("{\"a\": 01}").is_err());
         assert!(JsonNode::parse("[1,]").is_err());
         assert!(JsonNode::parse("\"a\" x").is_err());
+    }
+
+    #[test]
+    fn leaves_text_that_indenting_would_blow_up_as_it_is() {
+        let deep = format!("{}{}{}", "[ ".repeat(510), vec!["1"; 20_000].join(","), "]".repeat(510));
+        let node = JsonNode::parse(&deep).unwrap();
+
+        assert_eq!(node.pretty_printed(), node.compact());
+        assert!(matches!(pretty_text(&deep), Cow::Borrowed(text) if text == deep));
+        assert_eq!(pretty_text("[1]"), "[\n  1\n]");
+        assert_eq!(pretty_text("[1"), "[1");
+        let wide = format!("[{}]", vec!["{\"a\":[1]}"; 100_000].join(","));
+        assert!(matches!(pretty_text(&wide), Cow::Owned(text) if text.starts_with("[\n  {\n    \"a\": [\n      1\n")));
     }
 
     #[test]

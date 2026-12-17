@@ -22,6 +22,7 @@ pub use connection_url::*;
 pub use directories::*;
 pub use draft::*;
 pub use error::*;
+pub use files::{create_private_directory, open_private_for_append, replace_file, secure_data_directory, write_private_file};
 pub use former_name::*;
 pub use history::*;
 pub use import::*;

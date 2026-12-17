@@ -70,7 +70,7 @@ impl TransferError {
     fn message(&self) -> SharedString {
         match self {
             TransferError::Stopped => tr("Cancelled."),
-            TransferError::Failed(message) => message.clone().into(),
+            TransferError::Failed(message) => tr(message),
         }
     }
 
@@ -505,6 +505,13 @@ fn options_opacity(phase: &Phase) -> f32 {
     if phase.is_setup() { 1.0 } else { 0.6 }
 }
 
+/// `name` without characters that separate folders, end a file name or do not show, and without leading dots.
+fn plain_file_name(name: &str) -> String {
+    let plain: String = name.chars().map(|character| if character.is_control() || r#"/\:*?"<>|"#.contains(character) { '_' } else { character }).collect();
+    let plain = plain.trim_start_matches('.').trim();
+    if plain.is_empty() { "export".to_string() } else { plain.to_string() }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -568,5 +575,13 @@ mod tests {
         stop.stop();
         assert!(tokio::time::timeout(Duration::from_secs(2), receiver.recv()).await.is_ok());
         assert!(stop.is_stopped());
+    }
+
+    #[test]
+    fn suggested_file_names_stay_in_the_chosen_folder() {
+        assert_eq!(super::plain_file_name("orders"), "orders");
+        assert_eq!(super::plain_file_name("../../etc/x"), "_.._etc_x");
+        assert_eq!(super::plain_file_name("注文:一覧\n"), "注文_一覧_");
+        assert_eq!(super::plain_file_name(".."), "export");
     }
 }

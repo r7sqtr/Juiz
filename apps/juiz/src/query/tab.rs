@@ -379,11 +379,15 @@ impl QueryTab {
         cx.notify();
     }
 
-    /// Writes the tab's text now instead of after the pause in typing.
+    /// Writes the tab's text now instead of after the pause in typing. Passwords in it are not written.
     pub(super) fn save_text_now(&mut self, cx: &mut Context<Self>) {
         self.save_task = None;
+        if crate::connections::is_deleted(self.profile_id, cx) {
+            return;
+        }
+        let kind = self.workspace.read(cx).kind();
         let text = self.text(cx);
-        if let Err(error) = AppState::get(cx).tabs.save_text(&text, self.id, self.profile_id) {
+        if let Err(error) = AppState::get(cx).tabs.save_text(&juiz_sql::secrets::redacted(&text, kind), self.id, self.profile_id) {
             self.persistence_error = Some(trf("Could not save the editor text: %@", &[&error]).to_string());
             cx.notify();
         }
@@ -512,12 +516,18 @@ impl QueryTab {
                     return;
                 }
                 WriteCheck::Confirm(sql) => {
-                    let Ok((profile, database)) = this.update(cx, |this, cx| {
+                    let Ok((profile, dialect, shown_database, connecting)) = this.update(cx, |this, cx| {
+                        let connecting = this.ensure_connection(cx);
                         let workspace = this.workspace.read(cx);
-                        (workspace.profile().clone(), workspace.database_name())
+                        (workspace.profile().clone(), workspace.dialect(), workspace.database_name(), connecting)
                     }) else {
                         return;
                     };
+                    let selected = match connecting.await {
+                        Ok(connection) => runtime::spawn(async move { connection.current_database().await }).await.and_then(Result::ok).flatten(),
+                        Err(_) => None,
+                    };
+                    let database = logic::written_database(&statements, &dialect, selected.unwrap_or(shown_database));
                     let answer = cx.update(|cx| crate::confirm::confirm_writes(&sql, &profile, &database, window_handle, cx));
                     if !answer.await {
                         return;
@@ -531,7 +541,7 @@ impl QueryTab {
 
     fn write_check(&self, statements: &[SqlStatement], cx: &App) -> WriteCheck {
         let workspace = self.workspace.read(cx);
-        let writes = logic::writing_statements(statements, workspace.kind());
+        let writes = logic::writing_statements(statements, &workspace.dialect());
         let Some((first, _)) = writes.first() else {
             return WriteCheck::Run;
         };
@@ -593,7 +603,13 @@ impl QueryTab {
 
     /// Runs the statements and adds each result to the tab as it arrives.
     async fn stream(this: &WeakEntity<Self>, connection: Connection, statements: Vec<SqlStatement>, row_limit: usize, cx: &mut AsyncApp) -> Result<(), DatabaseError> {
-        let runner = Arc::new(QueryRunner::new(connection, row_limit));
+        let Ok(guard) = this.update(cx, |this, cx| {
+            let workspace = this.workspace.read(cx);
+            (workspace.safe_mode() == SafeMode::ReadOnly).then(|| session_access_sql(workspace.kind(), true))
+        }) else {
+            return Err(cancelled_error());
+        };
+        let runner = Arc::new(QueryRunner::new(connection, row_limit).guarded_by(guard));
         let cancelled = this
             .update(cx, |this, _| {
                 this.runner = Some(runner.clone());
@@ -657,9 +673,9 @@ impl QueryTab {
     }
 
     fn record_history(&mut self, statements: &[SqlStatement], cx: &mut Context<Self>) {
-        let namespace = self.workspace.read(cx).browsing_schema();
-        let entries = logic::history_entries(statements, &self.results, namespace.as_deref());
-        if entries.is_empty() {
+        let workspace = self.workspace.read(cx);
+        let entries = logic::history_entries(statements, &self.results, workspace.browsing_schema().as_deref(), workspace.kind());
+        if entries.is_empty() || crate::connections::is_deleted(self.profile_id, cx) {
             return;
         }
         let store = AppState::get(cx).history.clone();

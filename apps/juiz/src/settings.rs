@@ -193,12 +193,10 @@ impl Settings {
 
     fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            juiz_store::create_private_directory(parent)?;
         }
         let data = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-        let temporary = path.with_extension("json.tmp");
-        std::fs::write(&temporary, data)?;
-        std::fs::rename(&temporary, path)
+        juiz_store::write_private_file(path, &data)
     }
 
     /// The same settings with out-of-range values and unknown themes replaced by their defaults.

@@ -26,6 +26,9 @@ use crate::session::{EventSink, Job};
 /// How many events a [`Connection::stream`] receiver buffers before the connection waits for the reader.
 const EVENT_BUFFER: usize = 16;
 
+/// Tells whether the route to a server, such as an SSH tunnel, is still open.
+pub type RouteCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// A statement for [`Connection::apply_checked`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckedStatement {
@@ -120,9 +123,23 @@ impl std::fmt::Debug for Connection {
 impl Connection {
     /// Opens a session as `configuration` describes, honouring its TLS mode and connect timeout.
     pub async fn connect(configuration: &ConnectionConfiguration) -> Result<Connection, DatabaseError> {
+        Self::open(configuration, None).await
+    }
+
+    /// Like [`Connection::connect`], for a server reached through a tunnel. Once `is_route_open` returns `false`, the
+    /// session makes no further connection, so [`Connection::cancel_current_query`] fails instead of signing in to
+    /// whatever answers on the tunnel's address by then.
+    pub async fn connect_through(
+        configuration: &ConnectionConfiguration,
+        is_route_open: RouteCheck,
+    ) -> Result<Connection, DatabaseError> {
+        Self::open(configuration, Some(is_route_open)).await
+    }
+
+    async fn open(configuration: &ConnectionConfiguration, route: Option<RouteCheck>) -> Result<Connection, DatabaseError> {
         match configuration.kind {
-            DatabaseKind::MySql => mysql::connect(configuration).await,
-            DatabaseKind::PostgreSql => postgres::connect(configuration).await,
+            DatabaseKind::MySql => mysql::connect(configuration, route).await,
+            DatabaseKind::PostgreSql => postgres::connect(configuration, route).await,
         }
     }
 
@@ -247,15 +264,38 @@ impl Connection {
         outcome.await.unwrap_or(Ok(()))
     }
 
-    /// One page of a table for the data grid.
+    /// Checks `sql`, a statement built by [`Connection::dialect`] with `filter` in it, before it runs. A WHERE clause
+    /// typed by the user must stay inside the parentheses around it and only read data, as
+    /// [`juiz_sql::check_raw_filter`] tells; a MySQL server must also accept the whole as one statement, because the
+    /// session would run several. Other filters pass. [`Connection::fetch_page`] and [`Connection::count_rows`] check
+    /// their statements themselves.
+    pub async fn check_filtered_sql(&self, sql: &str, filter: &RowFilter) -> Result<(), DatabaseError> {
+        let RowFilter::RawWhere(clause) = filter else { return Ok(()) };
+        if clause.trim().is_empty() {
+            return Ok(());
+        }
+        juiz_sql::check_raw_filter(clause, &self.dialect())
+            .map_err(|problem| DatabaseError::new(ErrorKind::Server, problem.to_string()))?;
+        match self.kind() {
+            DatabaseKind::MySql => mysql::ensure_single_statement(self, sql).await,
+            DatabaseKind::PostgreSql => Ok(()),
+        }
+    }
+
+    /// One page of a table for the data grid. A typed WHERE clause is checked by [`Connection::check_filtered_sql`].
     pub async fn fetch_page(&self, request: &TablePageRequest) -> Result<QueryResult, DatabaseError> {
-        let results = self.execute(&self.dialect().select_page(request)).await?;
+        let sql = self.dialect().select_page(request);
+        self.check_filtered_sql(&sql, &request.filter).await?;
+        let results = self.execute(&sql).await?;
         Ok(results.into_iter().find(QueryResult::has_result_set).unwrap_or_default())
     }
 
-    /// The exact number of rows matching `filter`.
+    /// The exact number of rows matching `filter`. A typed WHERE clause is checked by
+    /// [`Connection::check_filtered_sql`].
     pub async fn count_rows(&self, table: &TableReference, filter: &RowFilter) -> Result<i64, DatabaseError> {
-        let rows = self.query_rows(&self.dialect().count_rows(table, filter)).await?;
+        let sql = self.dialect().count_rows(table, filter);
+        self.check_filtered_sql(&sql, filter).await?;
+        let rows = self.query_rows(&sql).await?;
         rows.first()
             .and_then(|row| row.first())
             .and_then(CellValue::text)

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
 use std::ops::Add;
@@ -397,6 +398,16 @@ pub fn delimited_field(text: &str, delimiter: char) -> String {
     format!("\"{}\"", text.replace('"', "\"\""))
 }
 
+/// `text` with a `'` in front when a spreadsheet would run it as a formula: text that is not a number and starts with
+/// `=`, `+`, `-`, `@`, a tab or a carriage return.
+pub fn formula_safe(text: &str) -> Cow<'_, str> {
+    if text.starts_with(['=', '+', '-', '@', '\t', '\r']) && Decimal::parse(text).is_none() {
+        Cow::Owned(format!("'{text}"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 /// One line of delimiter-separated text, without a line break at the end.
 pub fn delimited_line(fields: &[impl AsRef<str>], delimiter: char) -> String {
     let quoted: Vec<String> = fields.iter().map(|field| delimited_field(field.as_ref(), delimiter)).collect();
@@ -563,6 +574,16 @@ mod tests {
     fn quotes_only_when_needed() {
         assert_eq!(delimited_line(&["a", "b,c", "say \"hi\"", "two\nlines"], ','), "a,\"b,c\",\"say \"\"hi\"\"\",\"two\nlines\"");
         assert_eq!(delimited_line(&["a,b", "c"], '\t'), "a,b\tc");
+    }
+
+    #[test]
+    fn puts_an_apostrophe_before_formulas_but_not_numbers() {
+        for formula in ["=1+1", "+cmd", "-2+3", "@SUM(A1)", "\t=1", "\r=1", "-", "+81-3-1234"] {
+            assert_eq!(formula_safe(formula), format!("'{formula}"));
+        }
+        for plain in ["", "-12.5", "+3", "-1e5", "a=1", " =1", "2024-01-01", "日本"] {
+            assert_eq!(formula_safe(plain), plain);
+        }
     }
 
     #[test]

@@ -6,6 +6,8 @@ mod form;
 mod library;
 mod list;
 
+use std::collections::HashSet;
+
 use juiz_store::{ConnectionDraft, ConnectionProfile};
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
@@ -43,6 +45,17 @@ struct FormWindowRef {
 
 impl Global for FormWindowRef {}
 
+/// Connections deleted since Juiz started. Their workspaces may still be open, and must not save their SQL again.
+#[derive(Default)]
+struct DeletedConnections(HashSet<Uuid>);
+
+impl Global for DeletedConnections {}
+
+/// Whether the connection was deleted while Juiz was running.
+pub fn is_deleted(profile_id: Uuid, cx: &App) -> bool {
+    cx.try_global::<DeletedConnections>().is_some_and(|deleted| deleted.0.contains(&profile_id))
+}
+
 /// The saved connections, read from disk on first use.
 fn library(cx: &mut App) -> Entity<ConnectionLibrary> {
     if let Some(handle) = cx.try_global::<LibraryHandle>() {
@@ -51,8 +64,9 @@ fn library(cx: &mut App) -> Entity<ConnectionLibrary> {
     let state = AppState::get(cx);
     let store = state.connection_store.clone();
     let passwords = state.passwords.clone();
+    let traces = library::ConnectionTraces { history: state.history.clone(), tabs: state.tabs.clone(), pins: state.pins.clone(), layouts: state.layouts.clone() };
     let memory = state.data_directory.join("connection-list.json");
-    let entity = cx.new(|_| ConnectionLibrary::open(store, passwords, memory));
+    let entity = cx.new(|_| ConnectionLibrary::open(store, passwords, traces, memory));
     crate::trace::mark("connection library read");
     cx.set_global(LibraryHandle(entity.clone()));
     entity

@@ -2,6 +2,11 @@
 
 use crate::{SshEndpoint, SshTunnelError, SshTunnelOptions};
 
+/// Turns off what the user's ssh configuration may enable but a tunnel never needs: handing the agent or the display
+/// to a server, sharing a connection with other ssh processes, and running local commands.
+const ISOLATING_OPTIONS: [&str; 5] =
+    ["ForwardAgent=no", "ForwardX11=no", "ControlMaster=no", "ControlPath=none", "PermitLocalCommand=no"];
+
 /// Arguments for a tunnel that forwards `127.0.0.1:local_port` to `target_host:target_port` as seen from the SSH server.
 pub fn tunnel_arguments(
     endpoint: &SshEndpoint,
@@ -33,7 +38,8 @@ pub fn tunnel_arguments(
 
 /// Arguments that only complete the key exchange with `endpoint`, recording host keys not found in
 /// `options.known_hosts_files` into `known_hosts_file`. Authentication with `endpoint` is not attempted;
-/// earlier hops are used as they would be for a tunnel.
+/// earlier hops are used as they would be for a tunnel. Host names are recorded unhashed, so the caller can look up
+/// other keys of the same host.
 pub fn host_key_probe_arguments(
     endpoint: &SshEndpoint,
     known_hosts_file: &str,
@@ -44,7 +50,16 @@ pub fn host_key_probe_arguments(
         std::iter::once(known_hosts_file.to_string()).chain(options.known_hosts_files.iter().cloned()).collect();
     let mut arguments = vec!["-T".to_string()];
     arguments.extend(shared_options(&probe_options, false, true));
-    arguments.extend(strings(&["-o", "GlobalKnownHostsFile=/dev/null", "-o", "PreferredAuthentications=none"]));
+    arguments.extend(strings(&[
+        "-o",
+        "GlobalKnownHostsFile=/dev/null",
+        "-o",
+        "PreferredAuthentications=none",
+        "-o",
+        "ClearAllForwardings=yes",
+        "-o",
+        "HashKnownHosts=no",
+    ]));
     arguments.extend(proxy_options(&endpoint.jump_hosts, options)?);
     arguments.extend(destination_arguments(endpoint)?);
     arguments.push("true".to_string());
@@ -119,6 +134,7 @@ fn shared_options(options: &SshTunnelOptions, strict_host_keys: bool, batch_mode
         "-o".to_string(),
         format!("ConnectTimeout={seconds}"),
     ]);
+    arguments.extend(ISOLATING_OPTIONS.iter().flat_map(|option| ["-o".to_string(), (*option).to_string()]));
     arguments
 }
 

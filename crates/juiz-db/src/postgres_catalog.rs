@@ -1,3 +1,6 @@
+//! The catalog queries for PostgreSQL. They name the schema of every table, function and type, because a schema on the
+//! user's `search_path` could otherwise put its own in front of the server's.
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use juiz_core::{
@@ -10,20 +13,20 @@ use crate::catalog::text;
 
 pub(crate) async fn databases(connection: &Connection) -> Result<Vec<String>, DatabaseError> {
     let rows = connection
-        .query_rows("SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY datname")
+        .query_rows("SELECT datname FROM pg_catalog.pg_database WHERE datallowconn AND NOT datistemplate ORDER BY datname")
         .await?;
     Ok(rows.iter().filter_map(|row| text(row, 0)).collect())
 }
 
 pub(crate) async fn current_database(connection: &Connection) -> Result<Option<String>, DatabaseError> {
-    Ok(connection.query_rows("SELECT current_database()").await?.first().and_then(|row| text(row, 0)))
+    Ok(connection.query_rows("SELECT pg_catalog.current_database()").await?.first().and_then(|row| text(row, 0)))
 }
 
 pub(crate) async fn schemas(connection: &Connection) -> Result<Vec<String>, DatabaseError> {
     let rows = connection
         .query_rows(
-            "SELECT nspname FROM pg_namespace
-             WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'
+            "SELECT nspname FROM pg_catalog.pg_namespace
+             WHERE nspname OPERATOR(pg_catalog.!~) '^pg_' AND nspname <> 'information_schema'
              ORDER BY nspname",
         )
         .await?;
@@ -34,18 +37,18 @@ pub(crate) async fn objects(connection: &Connection, schema: &str) -> Result<Vec
     let namespace = connection.dialect().string_literal(schema);
     let relations = connection
         .query_rows(&format!(
-            "SELECT c.relname, c.relkind::text, c.reltuples::bigint::text
-             FROM pg_class c
-             JOIN pg_namespace n ON n.oid = c.relnamespace
+            "SELECT c.relname, c.relkind::pg_catalog.text, c.reltuples::bigint::pg_catalog.text
+             FROM pg_catalog.pg_class c
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
              WHERE n.nspname = {namespace} AND c.relkind IN ('r', 'p', 'f', 'v', 'm')
              ORDER BY c.relname"
         ))
         .await?;
     let routines = connection
         .query_rows(&format!(
-            "SELECT p.proname, p.prokind::text, p.oid::text
-             FROM pg_proc p
-             JOIN pg_namespace n ON n.oid = p.pronamespace
+            "SELECT p.proname, p.prokind::pg_catalog.text, p.oid::pg_catalog.text
+             FROM pg_catalog.pg_proc p
+             JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
              WHERE n.nspname = {namespace} AND p.prokind IN ('f', 'p')
              ORDER BY p.proname"
         ))
@@ -73,16 +76,16 @@ pub(crate) async fn columns(connection: &Connection, table: &TableReference) -> 
     let rows = connection
         .query_rows(&format!(
             "SELECT a.attname,
-                    format_type(a.atttypid, a.atttypmod),
-                    (NOT a.attnotnull)::text,
-                    pg_get_expr(d.adbin, d.adrelid),
-                    COALESCE(a.attnum = ANY(i.indkey), false)::text,
-                    col_description(c.oid, a.attnum)
-             FROM pg_attribute a
-             JOIN pg_class c ON c.oid = a.attrelid
-             JOIN pg_namespace n ON n.oid = c.relnamespace
-             LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
-             LEFT JOIN pg_index i ON i.indrelid = c.oid AND i.indisprimary
+                    pg_catalog.format_type(a.atttypid, a.atttypmod),
+                    (NOT a.attnotnull)::pg_catalog.text,
+                    pg_catalog.pg_get_expr(d.adbin, d.adrelid),
+                    COALESCE(a.attnum OPERATOR(pg_catalog.=) ANY (i.indkey), false)::pg_catalog.text,
+                    pg_catalog.col_description(c.oid, a.attnum)
+             FROM pg_catalog.pg_attribute a
+             JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+             LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+             LEFT JOIN pg_catalog.pg_index i ON i.indrelid = c.oid AND i.indisprimary
              WHERE {} AND c.relname = {}
                AND a.attnum > 0 AND NOT a.attisdropped
              ORDER BY a.attnum",
@@ -112,9 +115,9 @@ pub(crate) async fn column_names(connection: &Connection, schema: &str) -> Resul
     let rows = connection
         .query_rows(&format!(
             "SELECT c.relname, a.attname
-             FROM pg_attribute a
-             JOIN pg_class c ON c.oid = a.attrelid
-             JOIN pg_namespace n ON n.oid = c.relnamespace
+             FROM pg_catalog.pg_attribute a
+             JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
              WHERE n.nspname = {}
                AND c.relkind IN ('r', 'p', 'f', 'v', 'm')
                AND a.attnum > 0 AND NOT a.attisdropped
@@ -129,12 +132,12 @@ pub(crate) async fn primary_keys(connection: &Connection, schema: &str) -> Resul
     let rows = connection
         .query_rows(&format!(
             "SELECT c.relname, a.attname
-             FROM pg_index i
-             JOIN pg_class c ON c.oid = i.indrelid
-             JOIN pg_namespace n ON n.oid = c.relnamespace
-             JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = ANY(i.indkey)
+             FROM pg_catalog.pg_index i
+             JOIN pg_catalog.pg_class c ON c.oid = i.indrelid
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+             JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum OPERATOR(pg_catalog.=) ANY (i.indkey)
              WHERE i.indisprimary AND n.nspname = {}
-             ORDER BY c.relname, array_position(i.indkey::smallint[], a.attnum)",
+             ORDER BY c.relname, pg_catalog.array_position(i.indkey::smallint[], a.attnum)",
             connection.dialect().string_literal(schema)
         ))
         .await?;
@@ -147,7 +150,12 @@ pub(crate) async fn type_names(connection: &Connection, oids: &[u32]) -> Result<
     }
     let list: Vec<String> = oids.iter().collect::<BTreeSet<_>>().into_iter().map(u32::to_string).collect();
     let rows = connection
-        .query_rows(&format!("SELECT oid::text, format_type(oid, NULL) FROM pg_type WHERE oid IN ({})", list.join(", ")))
+        .query_rows(&format!(
+            "SELECT oid::pg_catalog.text, pg_catalog.format_type(oid, NULL)
+             FROM pg_catalog.pg_type
+             WHERE oid = ANY ('{{{}}}'::pg_catalog.oid[])",
+            list.join(",")
+        ))
         .await?;
     Ok(rows
         .iter()
@@ -169,10 +177,10 @@ pub(crate) async fn column_sources(
     }
     let rows = connection
         .query_rows(&format!(
-            "SELECT c.oid::text, a.attnum::text, n.nspname, c.relname, a.attname
-             FROM pg_attribute a
-             JOIN pg_class c ON c.oid = a.attrelid
-             JOIN pg_namespace n ON n.oid = c.relnamespace
+            "SELECT c.oid::pg_catalog.text, a.attnum::pg_catalog.text, n.nspname, c.relname, a.attname
+             FROM pg_catalog.pg_attribute a
+             JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
              WHERE (a.attrelid::bigint, a.attnum::integer) IN ({})",
             pairs.into_iter().collect::<Vec<_>>().join(", ")
         ))
@@ -198,16 +206,16 @@ pub(crate) async fn column_sources(
 pub(crate) async fn indexes(connection: &Connection, table: &TableReference) -> Result<Vec<IndexDefinition>, DatabaseError> {
     let rows = connection
         .query_rows(&format!(
-            "SELECT i.relname, ix.indisunique::text, ix.indisprimary::text, am.amname,
-                    (SELECT string_agg(pg_get_indexdef(ix.indexrelid, k, true), chr(31) ORDER BY k)
-                     FROM generate_series(1, ix.indnkeyatts) k),
-                    EXISTS (SELECT 1 FROM pg_constraint con
-                            WHERE con.conindid = ix.indexrelid AND con.conrelid = ix.indrelid AND con.contype IN ('p', 'u', 'x'))::text
-             FROM pg_index ix
-             JOIN pg_class t ON t.oid = ix.indrelid
-             JOIN pg_namespace n ON n.oid = t.relnamespace
-             JOIN pg_class i ON i.oid = ix.indexrelid
-             JOIN pg_am am ON am.oid = i.relam
+            "SELECT i.relname, ix.indisunique::pg_catalog.text, ix.indisprimary::pg_catalog.text, am.amname,
+                    (SELECT pg_catalog.string_agg(pg_catalog.pg_get_indexdef(ix.indexrelid, k, true), pg_catalog.chr(31) ORDER BY k)
+                     FROM pg_catalog.generate_series(1, ix.indnkeyatts) k),
+                    EXISTS (SELECT 1 FROM pg_catalog.pg_constraint con
+                            WHERE con.conindid = ix.indexrelid AND con.conrelid = ix.indrelid AND con.contype IN ('p', 'u', 'x'))::pg_catalog.text
+             FROM pg_catalog.pg_index ix
+             JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid
+             JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+             JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid
+             JOIN pg_catalog.pg_am am ON am.oid = i.relam
              WHERE {} AND t.relname = {}
              ORDER BY ix.indisprimary DESC, i.relname",
             schema_condition(connection, table, "n.nspname"),
@@ -254,7 +262,7 @@ async fn foreign_keys_where(
     let schema = match schema {
         Some(schema) => schema.to_owned(),
         None => connection
-            .query_rows("SELECT current_schema()")
+            .query_rows("SELECT pg_catalog.current_schema()")
             .await?
             .first()
             .and_then(|row| text(row, 0))
@@ -265,16 +273,16 @@ async fn foreign_keys_where(
             "SELECT src.relname, con.conname, cols.local, rn.nspname, ref.relname, cols.remote,
                     CASE con.confupdtype WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' WHEN 'r' THEN 'RESTRICT' ELSE 'NO ACTION' END,
                     CASE con.confdeltype WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' WHEN 'r' THEN 'RESTRICT' ELSE 'NO ACTION' END
-             FROM pg_constraint con
-             JOIN pg_class src ON src.oid = con.conrelid
-             JOIN pg_namespace sn ON sn.oid = src.relnamespace
-             JOIN pg_class ref ON ref.oid = con.confrelid
-             JOIN pg_namespace rn ON rn.oid = ref.relnamespace
+             FROM pg_catalog.pg_constraint con
+             JOIN pg_catalog.pg_class src ON src.oid = con.conrelid
+             JOIN pg_catalog.pg_namespace sn ON sn.oid = src.relnamespace
+             JOIN pg_catalog.pg_class ref ON ref.oid = con.confrelid
+             JOIN pg_catalog.pg_namespace rn ON rn.oid = ref.relnamespace
              CROSS JOIN LATERAL (
                  SELECT la.attname AS local, ra.attname AS remote, k.ord
-                 FROM unnest(con.conkey, con.confkey) WITH ORDINALITY AS k(local_num, remote_num, ord)
-                 JOIN pg_attribute la ON la.attrelid = con.conrelid AND la.attnum = k.local_num
-                 JOIN pg_attribute ra ON ra.attrelid = con.confrelid AND ra.attnum = k.remote_num
+                 FROM ROWS FROM (pg_catalog.unnest(con.conkey), pg_catalog.unnest(con.confkey)) WITH ORDINALITY AS k(local_num, remote_num, ord)
+                 JOIN pg_catalog.pg_attribute la ON la.attrelid = con.conrelid AND la.attnum = k.local_num
+                 JOIN pg_catalog.pg_attribute ra ON ra.attrelid = con.confrelid AND ra.attnum = k.remote_num
              ) cols
              WHERE con.contype = 'f' AND {condition}
              ORDER BY src.relname, con.conname, cols.ord"
@@ -286,10 +294,10 @@ async fn foreign_keys_where(
 pub(crate) async fn triggers(connection: &Connection, table: &TableReference) -> Result<Vec<TriggerDefinition>, DatabaseError> {
     let rows = connection
         .query_rows(&format!(
-            "SELECT tg.tgname, tg.tgtype::int::text, pg_get_triggerdef(tg.oid, true)
-             FROM pg_trigger tg
-             JOIN pg_class c ON c.oid = tg.tgrelid
-             JOIN pg_namespace n ON n.oid = c.relnamespace
+            "SELECT tg.tgname, tg.tgtype::int::pg_catalog.text, pg_catalog.pg_get_triggerdef(tg.oid, true)
+             FROM pg_catalog.pg_trigger tg
+             JOIN pg_catalog.pg_class c ON c.oid = tg.tgrelid
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
              WHERE NOT tg.tgisinternal AND {} AND c.relname = {}
              ORDER BY tg.tgname",
             schema_condition(connection, table, "n.nspname"),
@@ -330,13 +338,13 @@ pub(crate) async fn definition(connection: &Connection, object: &SchemaObject) -
             let Some(oid) = object.routine_key.as_deref().and_then(|key| key.parse::<u32>().ok()) else {
                 return Ok(None);
             };
-            format!("SELECT pg_get_functiondef({oid})")
+            format!("SELECT pg_catalog.pg_get_functiondef({oid})")
         }
         SchemaObjectKind::View => {
             let dialect = connection.dialect();
             format!(
-                "SELECT pg_get_viewdef(c.oid, true)
-                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                "SELECT pg_catalog.pg_get_viewdef(c.oid, true)
+                 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
                  WHERE n.nspname = {} AND c.relname = {}",
                 dialect.string_literal(&object.schema),
                 dialect.string_literal(&object.name)
@@ -350,6 +358,60 @@ pub(crate) async fn definition(connection: &Connection, object: &SchemaObject) -
 fn schema_condition(connection: &Connection, table: &TableReference, column: &str) -> String {
     match &table.schema {
         Some(schema) => format!("{column} = {}", connection.dialect().string_literal(schema)),
-        None => format!("{column} = current_schema()"),
+        None => format!("{column} = pg_catalog.current_schema()"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    const KEYWORDS: [&str; 13] = ["AND", "ANY", "BY", "COALESCE", "EXISTS", "FROM", "IN", "LATERAL", "ORDER", "OPERATOR", "ROWS", "WHERE", "cols"];
+    const KEYWORD_TYPES: [&str; 4] = ["bigint", "int", "integer", "smallint"];
+
+    fn is_word(character: char) -> bool {
+        character.is_alphanumeric() || character == '_'
+    }
+
+    /// The places in `sql` where the user's `search_path` would decide which table, function or type is meant.
+    fn unqualified_names(sql: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut start = 0;
+        while let Some(offset) = sql[start..].find(is_word) {
+            start += offset;
+            let rest = &sql[start..];
+            let end = rest.find(|character| !is_word(character)).unwrap_or(rest.len());
+            let (word, after) = rest.split_at(end);
+            let before = &sql[..start];
+            let is_qualified = before.ends_with('.');
+            let is_alias = before.ends_with(" AS ");
+            let names_table = (before.ends_with("FROM ") || before.ends_with("JOIN ")) && !KEYWORDS.contains(&word) && !after.starts_with('(');
+            let calls_function = after.starts_with('(') && !KEYWORDS.contains(&word) && !is_alias;
+            let names_type = before.ends_with("::") && !KEYWORD_TYPES.contains(&word);
+            if (!is_qualified && !before.ends_with('\'') && (names_table || calls_function || names_type)) && word != "pg_catalog" {
+                found.push(word.to_string());
+            }
+            start += end;
+        }
+        found
+    }
+
+    #[test]
+    fn finds_names_the_search_path_would_resolve() {
+        assert_eq!(
+            unqualified_names("SELECT format_type(a, 1)::text FROM pg_class c JOIN pg_catalog.pg_type t ON lower(x) = ANY (y)"),
+            ["format_type", "text", "pg_class", "lower"]
+        );
+        assert!(unqualified_names("SELECT pg_catalog.lower(x)::pg_catalog.text, y::bigint FROM pg_catalog.pg_class").is_empty());
+    }
+
+    #[test]
+    fn catalog_queries_do_not_depend_on_the_search_path() {
+        let source = include_str!("postgres_catalog.rs").split("#[cfg(test)]").next().unwrap();
+        let queries: Vec<&str> = source.split('"').skip(1).step_by(2).filter(|text| text.contains("SELECT") || text.contains("pg_")).collect();
+
+        assert!(queries.len() >= 15, "{}", queries.len());
+        for query in queries {
+            assert!(unqualified_names(query).is_empty(), "{:?} in {query}", unqualified_names(query));
+            assert!(!query.contains("~ '") && !query.contains("= ANY(") && !query.contains(" LIKE "), "{query}");
+        }
     }
 }

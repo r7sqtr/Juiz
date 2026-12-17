@@ -53,7 +53,7 @@ fn dump_file_name<Tz: chrono::TimeZone>(database: &str, at: &chrono::DateTime<Tz
 where
     Tz::Offset: std::fmt::Display,
 {
-    format!("{database}-{}.sql", file_stamp(at))
+    format!("{}-{}.sql", super::plain_file_name(database), file_stamp(at))
 }
 
 /// What a running dump has done so far: the table, the rows and the bytes written.
@@ -500,7 +500,11 @@ impl DumpRestoreSheet {
         };
         let file_name = file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         let message = trf("Restore %@ into %@?", &[&file_name, &target.database]);
-        let detail = tr("The file's statements run as they are. They can drop, replace or delete tables and data, and this cannot be undone from Juiz.");
+        let detail = format!(
+            "{}\n\n{}",
+            tr("The file's statements run as they are. They can drop, replace or delete tables and data, and this cannot be undone from Juiz."),
+            tr("Views, routines, triggers and events in the file will run with your account's rights. Restore only files you trust.")
+        );
         let answer = window.prompt(PromptLevel::Warning, &message, Some(&detail), &[PromptButton::Ok(tr("Restore")), PromptButton::Cancel(tr("Cancel"))], cx);
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {

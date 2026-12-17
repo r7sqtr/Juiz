@@ -110,6 +110,36 @@ impl QueryTabStore {
         }
     }
 
+    /// Removes a connection's tabs and their text, including text saved by earlier versions.
+    pub fn remove_all(&self, profile_id: Uuid) -> Result<(), StoreError> {
+        let legacy = self.directory.join(format!("{}.sql", uuid_string(profile_id)));
+        for removal in [std::fs::remove_dir_all(self.folder(profile_id)), std::fs::remove_file(legacy)] {
+            match removal {
+                Err(error) if !is_not_found(&error) => return Err(error.into()),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Replaces the saved text of a connection's tabs with what `change` returns, where it returns something.
+    pub fn rewrite_text(&self, profile_id: Uuid, change: impl Fn(&str) -> Option<String>) -> Result<(), StoreError> {
+        let entries = match std::fs::read_dir(self.folder(profile_id)) {
+            Ok(entries) => entries,
+            Err(error) if is_not_found(&error) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension().is_some_and(|extension| extension == "sql")
+                && let Some(text) = change(&std::fs::read_to_string(&path)?)
+            {
+                write_private_file(&path, text.as_bytes())?;
+            }
+        }
+        Ok(())
+    }
+
     fn folder(&self, profile_id: Uuid) -> PathBuf {
         self.directory.join(uuid_string(profile_id))
     }

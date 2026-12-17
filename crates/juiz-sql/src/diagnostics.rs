@@ -86,6 +86,11 @@ pub fn unfiltered_write_keyword(sql: &str, kind: DatabaseKind) -> Option<&'stati
         .map(|write| if upper(Some(write)) == "DELETE" { "DELETE" } else { "UPDATE" })
 }
 
+/// The first word of `sql` in upper case, past comments.
+pub fn first_keyword(sql: &str, kind: DatabaseKind) -> Option<String> {
+    without_comments(&tokens(sql, kind)).first().map(|token| upper(Some(token)))
+}
+
 fn without_comments<'a>(tokens: &[Token<'a>]) -> Vec<Token<'a>> {
     tokens.iter().filter(|token| !matches!(token.kind, TokenKind::LineComment | TokenKind::BlockComment)).copied().collect()
 }

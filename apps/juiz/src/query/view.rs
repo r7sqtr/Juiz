@@ -1593,13 +1593,7 @@ fn read_sql_file(path: &std::path::Path) -> Result<String, String> {
 
 /// Writes `text` next to `path` first and then moves it into place, so that a failed write leaves the file as it was.
 fn write_atomically(path: &std::path::Path, text: &str) -> Result<(), String> {
-    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-    let temporary = path.with_file_name(format!(".{name}.juiz-saving"));
-    std::fs::write(&temporary, text.as_bytes()).map_err(|error| error.to_string())?;
-    std::fs::rename(&temporary, path).map_err(|error| {
-        let _ = std::fs::remove_file(&temporary);
-        error.to_string()
-    })
+    juiz_store::replace_file(path, text.as_bytes()).map_err(|error| error.to_string())
 }
 
 fn file_name(path: &std::path::Path) -> String {

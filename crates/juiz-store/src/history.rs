@@ -5,7 +5,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::files::{is_not_found, iso8601, open_private_for_append, serialize_uuid, uuid_string, write_private_file};
+use crate::files::{create_private_directory, is_not_found, iso8601, open_private_for_append, serialize_uuid, uuid_string, write_private_file};
 use crate::{StoreError, application_support_directory};
 
 /// One statement run from the SQL editor.
@@ -83,11 +83,27 @@ impl QueryHistoryStore {
             return Ok(());
         }
         let text = Self::lines(entries.iter())?;
-        std::fs::create_dir_all(&self.directory)?;
+        create_private_directory(&self.directory)?;
         let mut file = open_private_for_append(&self.file_path(profile_id))?;
         file.write_all(text.as_bytes())?;
         if file.metadata()?.len() > Self::COMPACTION_SIZE {
             self.compact(profile_id)?;
+        }
+        Ok(())
+    }
+
+    /// Replaces the SQL of saved entries with what `change` returns, where it returns something.
+    pub fn rewrite_sql(&self, profile_id: Uuid, change: impl Fn(&str) -> Option<String>) -> Result<(), StoreError> {
+        let mut entries = self.load(profile_id)?;
+        let mut has_changed = false;
+        for entry in &mut entries {
+            if let Some(sql) = change(&entry.sql) {
+                entry.sql = sql;
+                has_changed = true;
+            }
+        }
+        if has_changed {
+            write_private_file(&self.file_path(profile_id), Self::lines(entries.iter().rev())?.as_bytes())?;
         }
         Ok(())
     }

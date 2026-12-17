@@ -6,6 +6,12 @@ use uuid::Uuid;
 use crate::ConnectionUrl;
 use crate::files::serialize_uuid;
 
+/// Whether `host` names this computer: `localhost` or a loopback address.
+pub fn is_this_computer(host: &str) -> bool {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|address| address.is_loopback())
+}
+
 /// The seven colors a tag can have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -81,6 +87,9 @@ pub struct ConnectionProfile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub database: Option<String>,
     pub tls_mode: TlsMode,
+    /// A PEM file with certificate authorities to trust besides the system's when verifying the server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_ca_file: Option<String>,
     /// The server is MariaDB rather than MySQL. Only meaningful when `kind` is MySQL.
     #[serde(rename = "isMariaDB")]
     pub is_maria_db: bool,
@@ -116,6 +125,7 @@ struct StoredProfile {
     username: String,
     database: Option<String>,
     tls_mode: Option<TlsMode>,
+    tls_ca_file: Option<String>,
     #[serde(rename = "isMariaDB")]
     is_maria_db: Option<bool>,
     tag: Option<ConnectionTag>,
@@ -142,6 +152,7 @@ impl From<StoredProfile> for ConnectionProfile {
             username: stored.username,
             database: stored.database,
             tls_mode: stored.tls_mode.unwrap_or_default(),
+            tls_ca_file: stored.tls_ca_file,
             is_maria_db: stored.is_maria_db.unwrap_or(false),
             tag: stored.tag,
             is_production,
@@ -167,6 +178,7 @@ impl ConnectionProfile {
             username: username.into(),
             database: None,
             tls_mode: TlsMode::Disabled,
+            tls_ca_file: None,
             is_maria_db: false,
             tag: None,
             is_production: false,
@@ -207,7 +219,13 @@ impl ConnectionProfile {
             Some(self.port),
             self.database.clone(),
         )
+        .with_tls_mode(self.tls_mode)
         .to_string()
+    }
+
+    /// Whether the password and the data cross the network unencrypted: no TLS, no tunnel, and not this computer.
+    pub fn is_exposed(&self) -> bool {
+        self.tls_mode == TlsMode::Disabled && !self.uses_tunnel() && !is_this_computer(&self.host)
     }
 
     /// Whether connections go through an SSH or AWS Session Manager relay.
@@ -224,6 +242,7 @@ impl ConnectionProfile {
         configuration.password = password;
         configuration.database = self.database.clone().filter(|database| !database.is_empty());
         configuration.tls_mode = self.tls_mode;
+        configuration.tls_ca_file = self.tls_ca_file.clone();
         configuration.tls_server_name = tunnel_port.map(|_| self.host.clone());
         configuration
     }

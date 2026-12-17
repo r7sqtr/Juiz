@@ -10,5 +10,6 @@ juiz-db.workspace = true
 juiz-sql.workspace = true
 juiz-store.workspace = true
 juiz-tunnel.workspace = true
+tempfile = "3.27.0"
 tokio.workspace = true
 uuid.workspace = true

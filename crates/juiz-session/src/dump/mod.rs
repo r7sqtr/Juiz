@@ -4,6 +4,7 @@
 mod literal;
 mod mysql;
 mod output;
+mod pending_file;
 mod postgres;
 mod restore;
 mod script;
@@ -22,6 +23,7 @@ use tokio::sync::Notify;
 
 use crate::DatabaseSession;
 use output::Output;
+pub use pending_file::PendingFile;
 
 /// Lets the user stop a dump or restore that is running.
 #[derive(Clone, Default)]
@@ -392,7 +394,7 @@ pub async fn dumpable_tables_with(connection: &Connection, target: &DumpTarget) 
 }
 
 /// Dumps `target` to `output` over a new connection of the session, through its tunnel if it has one.
-/// A failed or cancelled dump leaves no file behind.
+/// A failed or cancelled dump leaves no file behind, and one already at `output` as it was.
 pub async fn dump(
     session: &DatabaseSession,
     password: Option<String>,
@@ -471,6 +473,22 @@ pub async fn restore_with(
     restore::run(connection, database, input, progress, cancel).await
 }
 
+/// `text` with a space for every line break and other control character. Names may hold them, and a comment ends at
+/// the first one.
+fn single_line(text: &str) -> String {
+    text.replace(|character: char| character.is_control() || matches!(character, '\u{2028}' | '\u{2029}'), " ")
+}
+
+/// A `--` comment holding `text`, which may include names from the database, on one line.
+fn comment_line(text: &str) -> String {
+    format!("-- {}\n", single_line(text))
+}
+
+/// The comment above a part of the dump, set off by empty lines.
+fn heading(text: &str) -> String {
+    format!("\n--\n{}--\n\n", comment_line(text))
+}
+
 /// What a dump of one engine wrote, before the file is closed.
 struct DumpSummary {
     tables: usize,
@@ -541,6 +559,32 @@ mod tests {
         assert_eq!(unsupported_file(&[0x28, 0xB5, 0x2F, 0xFD, 0x00]), Some(UnsupportedFile::Compressed));
         assert_eq!(unsupported_file(b"-- MySQL dump"), None);
         assert_eq!(unsupported_file(b""), None);
+    }
+
+    #[test]
+    fn comments_stay_on_one_line() {
+        let name = "a\nSELECT 1;\r\nSELECT 2;\rSELECT 3;\u{0B}\u{85}\u{2028}\u{2029}\0b";
+        assert_eq!(comment_line(name), "-- a SELECT 1;  SELECT 2; SELECT 3;     b\n");
+        for kind in [DatabaseKind::MySql, DatabaseKind::PostgreSql] {
+            let script = format!("{}{}SELECT 4;\n", comment_line(name), heading(&format!("Data for {name}")));
+            let mut splitter = script::Splitter::new(kind, "shop", true);
+            let mut items = Vec::new();
+            for line in script.split_inclusive('\n') {
+                splitter.push_line(line.as_bytes(), &mut items).unwrap();
+            }
+            splitter.finish(&mut items);
+            assert_eq!(items, [script::Item::Statement { sql: b"SELECT 4".to_vec(), line: 7 }], "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn dumps_write_names_into_comments_only_through_the_helpers() {
+        for source in [include_str!("mysql.rs"), include_str!("postgres.rs")] {
+            let code = source.split("#[cfg(test)]").next().unwrap();
+            for text in code.lines().filter(|line| !line.trim_start().starts_with("//")).flat_map(|line| line.split('"').skip(1).step_by(2)) {
+                assert!(!(text.contains("-- ") && text.contains('{')), "{text}");
+            }
+        }
     }
 
     #[test]
