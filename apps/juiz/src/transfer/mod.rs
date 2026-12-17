@@ -218,7 +218,7 @@ fn save_directory(remembered: Option<&str>) -> PathBuf {
     remembered
         .map(PathBuf::from)
         .filter(|directory| directory.is_dir())
-        .unwrap_or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Downloads")).unwrap_or_else(|| PathBuf::from(".")))
+        .unwrap_or_else(|| dirs::download_dir().unwrap_or_else(|| PathBuf::from(".")))
 }
 
 /// Remembers the folder of a file chosen in a save or open panel, where the next save panel opens.

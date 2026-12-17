@@ -15,6 +15,9 @@ pub(crate) const OUTPUT_LIMIT: usize = 16_384;
 const TERMINATION_GRACE: Duration = Duration::from_secs(2);
 const READER_GRACE: Duration = Duration::from_secs(2);
 
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 /// Held while a port probe socket is open and while a child process is spawned. Sockets get their
@@ -25,7 +28,10 @@ pub(crate) fn spawn_lock() -> MutexGuard<'static, ()> {
 }
 
 /// Spawns `command` while no port probe socket is open.
+/// On Windows the child gets no console window, which a console program started from a GUI app would open.
 pub(crate) fn spawn(command: &mut Command) -> io::Result<Child> {
+    #[cfg(target_os = "windows")]
+    command.creation_flags(CREATE_NO_WINDOW);
     let _guard = spawn_lock();
     command.spawn()
 }

@@ -1607,7 +1607,7 @@ fn file_name(path: &std::path::Path) -> String {
 }
 
 fn home_directory() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// The state of an open Rename dialog.
