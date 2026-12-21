@@ -270,6 +270,9 @@ fn describe_dump_error(error: &DumpError) -> String {
         }
         DumpError::UnsupportedFile(UnsupportedFile::Compressed) => tr("The file is compressed. Decompress it to a plain .sql file first.").to_string(),
         DumpError::UnsupportedCommand { line, command } => trf("Line %@: the psql command %@ cannot be run here. Nothing was restored.", &[line, command]).to_string(),
+        DumpError::OtherDatabase { line, statement } => {
+            format!("{}\n{statement}", trf("Line %@: the file selects, creates or drops a database other than the one restored to, so nothing was restored.", &[line]))
+        }
     }
 }
 

@@ -310,6 +310,9 @@ pub enum DumpError {
     UnsupportedFile(UnsupportedFile),
     /// The restored file uses a psql command that cannot be followed, such as `\connect` to another database.
     UnsupportedCommand { line: u64, command: String },
+    /// The restored MySQL file selects, creates or drops a database other than the one restored to, or one whose name
+    /// cannot be read, in the statement that starts on `line`. Nothing was run.
+    OtherDatabase { line: u64, statement: String },
     /// The server is too old for the dump.
     UnsupportedServer(String),
 }
@@ -326,6 +329,10 @@ impl fmt::Display for DumpError {
             ),
             DumpError::UnsupportedFile(UnsupportedFile::Compressed) => formatter.write_str("The file is compressed. Decompress it to a plain .sql file first."),
             DumpError::UnsupportedCommand { line, command } => write!(formatter, "Line {line}: the psql command {command} cannot be run here."),
+            DumpError::OtherDatabase { line, statement } => write!(
+                formatter,
+                "Line {line}: the file selects, creates or drops a database other than the one restored to, so nothing was restored.\n{statement}"
+            ),
         }
     }
 }

@@ -509,6 +509,16 @@ async fn restores_files_written_by_mysqldump() {
             assert_eq!(rows(&connection, "SELECT amount FROM itest_fixture_orders WHERE id = 13").await, vec![vec![text("0.00")]], "{name}: trigger");
         }
         drop_mysql_objects(&connection, "itest_fixture", &[]).await;
+
+        let elsewhere = directory.file("elsewhere.sql");
+        std::fs::write(
+            &elsewhere,
+            format!("CREATE DATABASE IF NOT EXISTS `{MYSQL_DESTINATION}`;\nUSE `{MYSQL_DESTINATION}`;\nCREATE TABLE itest_use_probe (id int);\n\nUSE mysql;\nSELECT 1;\n"),
+        )
+        .unwrap();
+        let error = restore_from(&connection, MYSQL_DESTINATION, &elsewhere).await.unwrap_err();
+        assert_eq!(error, DumpError::OtherDatabase { line: 5, statement: "USE mysql".into() }, "{name}");
+        assert_eq!(column(&connection, "SELECT count(*) FROM information_schema.TABLES WHERE TABLE_NAME = 'itest_use_probe'").await, ["0"], "{name}: a statement ran");
         connection.close().await.unwrap();
     }
 }

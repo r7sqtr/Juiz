@@ -51,6 +51,8 @@ enum WriteCheck {
     Run,
     /// Blocked by read-only safe mode, at the first statement that may write.
     Blocked(usize),
+    /// Not run because the statement at this position would set a password to the `'***'` that saving left.
+    HiddenPassword(usize),
     /// "Confirm writes" asks about these statements first.
     Confirm(Vec<String>),
 }
@@ -190,6 +192,8 @@ impl QueryTab {
             let workspace = workspace.read(cx);
             (workspace.kind(), workspace.dialect(), workspace.completion_catalog().clone(), workspace.profile().id)
         };
+        let file_text = file_path.as_ref().and_then(|path| std::fs::read(path).ok()).and_then(|data| DelimitedImport::decode(&data));
+        let text = logic::opened_text(text, file_text.as_deref(), kind);
         let editor = cx.new(|cx| {
             let mut editor = SqlEditor::new(window, cx);
             editor.set_dialect(kind, dialect.backslash_escapes, cx);
@@ -199,7 +203,6 @@ impl QueryTab {
             }
             editor
         });
-        let file_text = file_path.as_ref().and_then(|path| std::fs::read(path).ok()).and_then(|data| DelimitedImport::decode(&data));
         let subscriptions = vec![cx.subscribe(&editor, |this, _, event: &SqlEditorEvent, cx| {
             if *event == SqlEditorEvent::Changed {
                 this.text_changed(cx);
@@ -515,6 +518,10 @@ impl QueryTab {
                     let _ = this.update(cx, |this, cx| this.show_blocked(&statements, index, cx));
                     return;
                 }
+                WriteCheck::HiddenPassword(index) => {
+                    let _ = this.update(cx, |this, cx| this.show_hidden_password(&statements, index, cx));
+                    return;
+                }
                 WriteCheck::Confirm(sql) => {
                     let Ok((profile, dialect, shown_database, connecting)) = this.update(cx, |this, cx| {
                         let connecting = this.ensure_connection(cx);
@@ -527,7 +534,13 @@ impl QueryTab {
                         Ok(connection) => runtime::spawn(async move { connection.current_database().await }).await.and_then(Result::ok).flatten(),
                         Err(_) => None,
                     };
-                    let database = logic::written_database(&statements, &dialect, selected.unwrap_or(shown_database));
+                    let database = match logic::written_database(&statements, &dialect, selected.unwrap_or(shown_database)) {
+                        Ok(database) => database,
+                        Err(index) => {
+                            let _ = this.update(cx, |this, cx| this.show_unreadable_database(&statements, index, cx));
+                            return;
+                        }
+                    };
                     let answer = cx.update(|cx| crate::confirm::confirm_writes(&sql, &profile, &database, window_handle, cx));
                     if !answer.await {
                         return;
@@ -541,13 +554,16 @@ impl QueryTab {
 
     fn write_check(&self, statements: &[SqlStatement], cx: &App) -> WriteCheck {
         let workspace = self.workspace.read(cx);
+        if let Some(index) = logic::hidden_password_statement(statements, workspace.kind()) {
+            return WriteCheck::HiddenPassword(index);
+        }
         let writes = logic::writing_statements(statements, &workspace.dialect());
         let Some((first, _)) = writes.first() else {
             return WriteCheck::Run;
         };
         match workspace.safe_mode() {
             SafeMode::Off => WriteCheck::Run,
-            SafeMode::ConfirmWrites => WriteCheck::Confirm(writes.iter().map(|(_, statement)| statement.text.clone()).collect()),
+            SafeMode::ConfirmWrites => WriteCheck::Confirm(logic::confirmed_statements(statements, &workspace.dialect())),
             SafeMode::ReadOnly => WriteCheck::Blocked(*first),
         }
     }
@@ -559,6 +575,30 @@ impl QueryTab {
         let error = DatabaseError::new(
             ErrorKind::Server,
             tr("Not run: this connection is read-only (safe mode). Nothing was executed. To write, change Safe Mode in the connection settings.").to_string(),
+        );
+        self.replace_results(vec![local_result(index, statement, error)], cx);
+        cx.notify();
+    }
+
+    fn show_hidden_password(&mut self, statements: &[SqlStatement], index: usize, cx: &mut Context<Self>) {
+        let Some(statement) = statements.get(index).cloned() else {
+            return;
+        };
+        let error = DatabaseError::new(
+            ErrorKind::Server,
+            tr("Not run: the password in this statement is '***', which Juiz saved in place of the password you typed. Nothing was executed. Type the password again.").to_string(),
+        );
+        self.replace_results(vec![local_result(index, statement, error)], cx);
+        cx.notify();
+    }
+
+    fn show_unreadable_database(&mut self, statements: &[SqlStatement], index: usize, cx: &mut Context<Self>) {
+        let Some(statement) = statements.get(index).cloned() else {
+            return;
+        };
+        let error = DatabaseError::new(
+            ErrorKind::Server,
+            tr("Not run: the database this statement selects could not be read, so the writes cannot be confirmed for it. Nothing was executed. Write the name as is or in backquotes.").to_string(),
         );
         self.replace_results(vec![local_result(index, statement, error)], cx);
         cx.notify();

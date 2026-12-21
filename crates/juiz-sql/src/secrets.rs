@@ -16,15 +16,7 @@ const MASK: &str = "'***'";
 ///
 /// The server's string escapes are not known here, so text is hidden when either reading makes it a password.
 pub fn redacted(sql: &str, kind: DatabaseKind) -> Cow<'_, str> {
-    let mut secrets = Vec::new();
-    let default = LexicalRules { opens_executable_comments: true, ..LexicalRules::new(kind, kind == DatabaseKind::MySql) };
-    collect(sql, 0, default, true, &mut secrets);
-    if sql.contains('\\') {
-        collect(sql, 0, LexicalRules { backslash_escapes: !default.backslash_escapes, ..default }, true, &mut secrets);
-        if let Some(ansi) = default.with_ansi_quotes(sql) {
-            collect(sql, 0, ansi, true, &mut secrets);
-        }
-    }
+    let mut secrets = secret_ranges(sql, kind);
     if secrets.is_empty() {
         return Cow::Borrowed(sql);
     }
@@ -42,6 +34,26 @@ pub fn redacted(sql: &str, kind: DatabaseKind) -> Cow<'_, str> {
     }
     output.push_str(&sql[written..]);
     Cow::Owned(output)
+}
+
+/// Whether `sql` gives `'***'`, the text [`redacted`] puts in place of a password, as a password: it was restored
+/// from saved SQL whose password was hidden, and running it would set the password to those three characters.
+pub fn holds_hidden_password(sql: &str, kind: DatabaseKind) -> bool {
+    secret_ranges(sql, kind).into_iter().any(|range| &sql[range] == MASK)
+}
+
+/// The byte ranges of the strings in `sql` that give a password, read with either string escape setting.
+fn secret_ranges(sql: &str, kind: DatabaseKind) -> Vec<Range<usize>> {
+    let mut secrets = Vec::new();
+    let default = LexicalRules { opens_executable_comments: true, ..LexicalRules::new(kind, kind == DatabaseKind::MySql) };
+    collect(sql, 0, default, true, &mut secrets);
+    if sql.contains('\\') {
+        collect(sql, 0, LexicalRules { backslash_escapes: !default.backslash_escapes, ..default }, true, &mut secrets);
+        if let Some(ansi) = default.with_ansi_quotes(sql) {
+            collect(sql, 0, ansi, true, &mut secrets);
+        }
+    }
+    secrets
 }
 
 /// Adds the ranges of the passwords in `sql`, which starts at `offset` in the whole text, to `secrets`. With
@@ -312,6 +324,26 @@ mod tests {
     fn hides_unclosed_passwords_to_the_end() {
         assert_eq!(redacted("ALTER USER a IDENTIFIED BY 'p; SELECT 1", DatabaseKind::MySql), "ALTER USER a IDENTIFIED BY '***'");
         assert_eq!(redacted("ALTER USER a PASSWORD $$p", DatabaseKind::PostgreSql), "ALTER USER a PASSWORD '***'");
+    }
+
+    #[test]
+    fn finds_passwords_that_were_hidden() {
+        for (sql, kind) in [
+            ("ALTER USER a IDENTIFIED BY '***'", DatabaseKind::MySql),
+            ("SELECT 1; CREATE USER b IDENTIFIED BY '***'", DatabaseKind::MySql),
+            ("ALTER ROLE a PASSWORD '***'", DatabaseKind::PostgreSql),
+            ("DO $$ BEGIN CREATE ROLE a PASSWORD '***'; END $$", DatabaseKind::PostgreSql),
+        ] {
+            assert!(holds_hidden_password(sql, kind), "{sql}");
+        }
+        for (sql, kind) in [
+            ("ALTER USER a IDENTIFIED BY 'p'", DatabaseKind::MySql),
+            ("SELECT '***'", DatabaseKind::MySql),
+            ("UPDATE t SET note = '***'", DatabaseKind::PostgreSql),
+            ("ALTER ROLE a PASSWORD '****'", DatabaseKind::PostgreSql),
+        ] {
+            assert!(!holds_hidden_password(sql, kind), "{sql}");
+        }
     }
 
     #[test]
