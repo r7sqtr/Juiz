@@ -3,6 +3,7 @@
 
 pub mod classifier;
 pub mod completion;
+pub mod database_change;
 pub mod diagnostics;
 pub mod formatter;
 mod lexer;

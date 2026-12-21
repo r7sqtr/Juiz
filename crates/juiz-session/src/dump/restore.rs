@@ -6,8 +6,9 @@ use std::io::{BufRead, BufReader, Read};
 use std::ops::Range;
 use std::path::Path;
 
-use juiz_core::{DatabaseError, DatabaseKind, ErrorKind};
+use juiz_core::{DatabaseError, DatabaseKind, ErrorKind, SqlDialect};
 use juiz_db::{BatchError, Bytes, Connection};
+use juiz_sql::database_change::database_change;
 use tokio::sync::mpsc;
 
 use super::script::{Item, Splitter, too_long};
@@ -32,9 +33,16 @@ pub(super) async fn run(connection: &Connection, database: &str, input: &Path, p
     let size = std::fs::metadata(input)?.len();
     progress.set_total_bytes(size);
     progress.set_bytes(0);
-    let file = File::open(input)?;
     let kind = connection.kind();
-    let splitter = Splitter::new(kind, database, connection.dialect().backslash_escapes).with_statement_limit(LONGEST);
+    let dialect = connection.dialect();
+    let splitter = || Splitter::new(kind, database, dialect.backslash_escapes).with_statement_limit(LONGEST);
+    if kind == DatabaseKind::MySql {
+        let (file, splitter, database, scan_cancel) = (File::open(input)?, splitter(), database.to_string(), cancel.clone());
+        let scan = tokio::task::spawn_blocking(move || check_databases(file, splitter, LONGEST, &database, &dialect, &scan_cancel));
+        unless_cancelled(cancel, scan).await?.map_err(|error| DumpError::Io(error.to_string()))??;
+    }
+    let file = File::open(input)?;
+    let splitter = splitter();
     let (sender, mut items) = mpsc::channel(QUEUE);
     let reading_progress = progress.clone();
     let reader = tokio::task::spawn_blocking(move || read(file, splitter, LONGEST, sender, reading_progress));
@@ -188,44 +196,68 @@ fn first_word(sql: &[u8]) -> &[u8] {
 
 /// Reads `file` line by line into `splitter` and sends what it splits off, until the file ends or the receiver
 /// goes away. A line of more than `line_limit` bytes ends the reading with an error.
-fn read(file: impl Read, mut splitter: Splitter, line_limit: usize, sender: mpsc::Sender<Result<Item, DumpError>>, progress: TransferProgress) {
+fn read(file: impl Read, splitter: Splitter, line_limit: usize, sender: mpsc::Sender<Result<Item, DumpError>>, progress: TransferProgress) {
+    let outcome = split_file(file, splitter, line_limit, |bytes| progress.set_bytes(bytes), |item| Ok(sender.blocking_send(Ok(item)).is_ok()));
+    if let Err(error) = outcome {
+        let _ = sender.blocking_send(Err(error));
+    }
+}
+
+/// Reads all of `file` before anything runs, failing at the first statement that selects, creates or drops a
+/// database other than `database`, or one whose database cannot be read. A MySQL restore cannot be rolled back, so
+/// a file that would write outside the database the user confirmed must not start.
+fn check_databases(file: impl Read, splitter: Splitter, line_limit: usize, database: &str, dialect: &SqlDialect, cancel: &CancelToken) -> Result<(), DumpError> {
+    split_file(file, splitter, line_limit, |_| {}, |item| {
+        if cancel.is_cancelled() {
+            return Err(DumpError::Cancelled);
+        }
+        if let Item::Statement { sql, line } = &item
+            && database_change(&String::from_utf8_lossy(sql), dialect).is_some_and(|change| change.database() != Some(database))
+        {
+            return Err(DumpError::OtherDatabase { line: *line, statement: preview(sql) });
+        }
+        Ok(true)
+    })
+}
+
+/// Reads `file` line by line into `splitter` and hands what it splits off to `take`, telling `read` how many
+/// bytes were read after each line, until the file ends or `take` returns `false`. A line of more than
+/// `line_limit` bytes ends the reading with an error.
+fn split_file(
+    file: impl Read,
+    mut splitter: Splitter,
+    line_limit: usize,
+    mut read: impl FnMut(u64),
+    mut take: impl FnMut(Item) -> Result<bool, DumpError>,
+) -> Result<(), DumpError> {
     let mut reader = BufReader::with_capacity(1024 * 1024, file);
     let mut line = Vec::with_capacity(64 * 1024);
     let mut items = Vec::new();
-    let mut read = 0u64;
+    let mut bytes = 0u64;
     let mut number = 0u64;
     loop {
         line.clear();
         number += 1;
-        match reader.by_ref().take((line_limit as u64).saturating_add(1)).read_until(b'\n', &mut line) {
-            Ok(0) => break,
-            Ok(count) if count > line_limit => {
-                let _ = sender.blocking_send(Err(too_long("line", number, line_limit)));
-                return;
-            }
-            Ok(count) => read += count as u64,
-            Err(error) => {
-                let _ = sender.blocking_send(Err(error.into()));
-                return;
-            }
+        match reader.by_ref().take((line_limit as u64).saturating_add(1)).read_until(b'\n', &mut line)? {
+            0 => break,
+            count if count > line_limit => return Err(too_long("line", number, line_limit)),
+            count => bytes += count as u64,
         }
-        if let Err(error) = splitter.push_line(&line, &mut items) {
-            let _ = sender.blocking_send(Err(error));
-            return;
-        }
+        splitter.push_line(&line, &mut items)?;
         for item in items.drain(..) {
-            if sender.blocking_send(Ok(item)).is_err() {
-                return;
+            if !take(item)? {
+                return Ok(());
             }
         }
-        progress.set_bytes(read);
+        read(bytes);
     }
     splitter.finish(&mut items);
     for item in items.drain(..) {
-        if sender.blocking_send(Ok(item)).is_err() {
-            return;
+        if !take(item)? {
+            return Ok(());
         }
     }
+    Ok(())
 }
 
 /// Runs the statements of `items`, sending INSERT and REPLACE statements through `batch` when there is one.
@@ -350,8 +382,35 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::super::script::{Item, Splitter, too_long};
-    use super::super::{DumpError, TransferProgress};
-    use super::{Batch, is_insert, preview, read};
+    use juiz_core::SqlDialect;
+
+    use super::super::{CancelToken, DumpError, TransferProgress};
+    use super::{Batch, check_databases, is_insert, preview, read};
+
+    fn check_mysql(script: &str, cancel: &CancelToken) -> Result<(), DumpError> {
+        let splitter = Splitter::new(DatabaseKind::MySql, "shop", true);
+        check_databases(script.as_bytes(), splitter, 1024, "shop", &SqlDialect::new(DatabaseKind::MySql, true), cancel)
+    }
+
+    #[test]
+    fn refuses_files_that_leave_the_database_restored_to() {
+        let check = |script: &str| check_mysql(script, &CancelToken::new());
+        let other = |line: u64, statement: &str| Err(DumpError::OtherDatabase { line, statement: statement.into() });
+        assert_eq!(check("CREATE DATABASE /*!32312 IF NOT EXISTS*/ `shop`;\nUSE `shop`;\nINSERT INTO t VALUES ('USE other');\n"), Ok(()));
+        assert_eq!(check("INSERT INTO t VALUES (1);\nUSE `shop_live`;\nINSERT INTO t VALUES (2);\n"), other(2, "USE `shop_live`"));
+        assert_eq!(check("USE SHOP;\n"), other(1, "USE SHOP"));
+        assert_eq!(check("SELECT 1;\n/*!40000 DROP DATABASE IF EXISTS `other`*/;\n"), other(2, "/*!40000 DROP DATABASE IF EXISTS `other`*/"));
+        assert_eq!(check("CREATE SCHEMA other;\n"), other(1, "CREATE SCHEMA other"));
+        assert_eq!(check("USE \"shop\";\n"), other(1, "USE \"shop\""));
+        assert_eq!(check("DELIMITER ;;\nUSE other;;\n"), other(2, "USE other"));
+    }
+
+    #[test]
+    fn stops_checking_a_file_when_cancelled() {
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        assert_eq!(check_mysql("SELECT 1;\n", &cancel), Err(DumpError::Cancelled));
+    }
 
     fn read_with_limits(script: &str, line: usize, statement: usize) -> Vec<Result<Item, DumpError>> {
         let (sender, mut receiver) = mpsc::channel(64);

@@ -233,7 +233,7 @@ pub fn tls_caution(draft: &ConnectionDraft) -> Option<SharedString> {
         return Some(tr("Not encrypted: the password and the data can be read on the network. Choose “Encrypt and verify the server”."));
     }
     (draft.tls_mode() == TlsMode::Required && draft.tunnel == TunnelKind::None)
-        .then(|| tr("Encrypted, but another server could pose as this one. Choose “Encrypt and verify the server” when its certificate can be checked."))
+        .then(|| tr("Encrypted, but another server could pose as this one and, on MySQL, receive the password. Choose “Encrypt and verify the server” when its certificate can be checked."))
 }
 
 /// "Direct", "SSH bastion", "SSH (2 hops) bastion → jump-db" or "AWS SSM i-0123".

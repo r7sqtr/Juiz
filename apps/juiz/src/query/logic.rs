@@ -11,8 +11,8 @@ use juiz_core::{CellValue, DatabaseKind, ErrorKind, SqlDialect, natural_compare}
 use juiz_session::StatementResult;
 use juiz_sql::SqlStatement;
 use juiz_sql::classifier::is_read_only_in;
-use juiz_sql::diagnostics::first_keyword;
-use juiz_sql::secrets::redacted;
+use juiz_sql::database_change::{DatabaseChange, database_change};
+use juiz_sql::secrets::{holds_hidden_password, redacted};
 use juiz_store::QueryHistoryEntry;
 use gpui_kit::SharedString;
 
@@ -231,33 +231,53 @@ pub fn writing_statements<'a>(statements: &'a [SqlStatement], dialect: &SqlDiale
     statements.iter().enumerate().filter(|(_, statement)| !is_read_only_in(&statement.text, dialect)).collect()
 }
 
-/// The database the last write in `statements` runs in: the one a `USE` before it selects, otherwise `selected`.
-pub fn written_database(statements: &[SqlStatement], dialect: &SqlDialect, selected: String) -> String {
-    let mut current = selected.clone();
-    let mut written = selected;
-    for statement in statements {
-        if let Some(name) = used_database(&statement.text, dialect.kind) {
-            current = name;
-        } else if !is_read_only_in(&statement.text, dialect) {
-            written = current.clone();
+/// The text a tab opens with: the text saved for it, or the text of its file when the saved text is the file's with
+/// its passwords hidden, as tabs are saved.
+pub fn opened_text<'a>(saved: &'a str, file: Option<&'a str>, kind: DatabaseKind) -> &'a str {
+    match file {
+        Some(file) if file != saved && redacted(file, kind) == saved => file,
+        _ => saved,
+    }
+}
+
+/// The position of the first statement that would set a password to `'***'`, the text that saving put in place of
+/// the password it gave.
+pub fn hidden_password_statement(statements: &[SqlStatement], kind: DatabaseKind) -> Option<usize> {
+    statements.iter().position(|statement| holds_hidden_password(&statement.text, kind))
+}
+
+/// The statements "Confirm writes" asks about: those that may write, and the `USE` statements that choose where
+/// they run.
+pub fn confirmed_statements(statements: &[SqlStatement], dialect: &SqlDialect) -> Vec<String> {
+    statements
+        .iter()
+        .filter(|statement| !is_read_only_in(&statement.text, dialect) || database_change(&statement.text, dialect).is_some())
+        .map(|statement| statement.text.clone())
+        .collect()
+}
+
+/// The database the last write in `statements` runs in: the one it creates or drops, else the one a `USE` before it
+/// selects, otherwise `selected`. The position of the statement whose database cannot be read when that keeps the
+/// answer from being certain.
+pub fn written_database(statements: &[SqlStatement], dialect: &SqlDialect, selected: String) -> Result<String, usize> {
+    let mut current = Ok(selected.clone());
+    let mut written = Ok(selected);
+    for (index, statement) in statements.iter().enumerate() {
+        let writes = !is_read_only_in(&statement.text, dialect);
+        match database_change(&statement.text, dialect) {
+            Some(DatabaseChange::Use(name)) => current = Ok(name),
+            Some(DatabaseChange::Create(name) | DatabaseChange::Drop(name)) => written = Ok(name),
+            Some(DatabaseChange::Unreadable) => {
+                current = Err(index);
+                if writes {
+                    written = Err(index);
+                }
+            }
+            None if writes => written = current.clone(),
+            None => {}
         }
     }
     written
-}
-
-/// The name in a MySQL `USE` statement.
-fn used_database(sql: &str, kind: DatabaseKind) -> Option<String> {
-    if kind != DatabaseKind::MySql || first_keyword(sql, kind).as_deref() != Some("USE") {
-        return None;
-    }
-    let upper = sql.to_ascii_uppercase();
-    let start = upper.rmatch_indices("USE").map(|(index, word)| index + word.len()).find(|end| sql[*end..].starts_with(|next: char| next.is_whitespace() || next == '`'))?;
-    let name = sql[start..].trim().trim_end_matches(';').trim();
-    let name = match name.strip_prefix('`').and_then(|inner| inner.strip_suffix('`')) {
-        Some(inner) => inner.replace("``", "`"),
-        None => name.to_string(),
-    };
-    (!name.is_empty()).then_some(name)
 }
 
 /// One history entry per statement that produced results: whether all of them succeeded, how long they took
@@ -471,7 +491,7 @@ mod tests {
     use super::{
         adjacent_index, apply_committed, clamp_page, clamp_to_text, close_needs_confirmation, current_statements, date_text, duration_text,
         error_selection, file_title, filter_history, footer_text, history_entries, history_insertion, index_after_close, next_tab_title, page_count,
-        page_range, page_range_text, preferred_result, renamed_title, restored_tab_title, result_title, run_notification, side_by_side_tabs, written_database,
+        page_range, page_range_text, preferred_result, renamed_title, restored_tab_title, result_title, run_notification, side_by_side_tabs, written_database, confirmed_statements, hidden_password_statement, opened_text,
         sorted_order, split_footer, statistics_text, stepped_selection, summary_text, toggle_tab_selection, writing_statements,
     };
 
@@ -651,12 +671,43 @@ mod tests {
             let statements: Vec<SqlStatement> = sql.iter().map(|sql| statement(sql, 0)).collect();
             written_database(&statements, &SqlDialect::new(DatabaseKind::MySql, true), "shop".into())
         };
-        assert_eq!(database(&["INSERT INTO t VALUES (1)"]), "shop");
-        assert_eq!(database(&["USE `my``db`", "INSERT INTO t VALUES (1)"]), "my`db");
-        assert_eq!(database(&["-- use other\nuse\nlive;", "INSERT INTO t VALUES (1)", "USE later"]), "live");
-        assert_eq!(database(&["SELECT 1", "USE later"]), "shop");
-        let statements = vec![statement("INSERT INTO t VALUES (1)", 0)];
-        assert_eq!(written_database(&statements, &SqlDialect::new(DatabaseKind::PostgreSql, false), "app".into()), "app");
+        let insert = "INSERT INTO t VALUES (1)";
+        assert_eq!(database(&[insert]), Ok("shop".into()));
+        assert_eq!(database(&["USE `my``db`", insert]), Ok("my`db".into()));
+        assert_eq!(database(&["-- use other\nuse\nlive;", insert, "USE later"]), Ok("live".into()));
+        assert_eq!(database(&["SELECT 1", "USE later"]), Ok("shop".into()));
+        assert_eq!(database(&["USE/**/prod", insert]), Ok("prod".into()));
+        assert_eq!(database(&["USE prod -- USE staging\n", insert]), Ok("prod".into()));
+        assert_eq!(database(&["USE prod /* USE staging */", insert]), Ok("prod".into()));
+        assert_eq!(database(&["USE warehouse -- note", insert]), Ok("warehouse".into()));
+        assert_eq!(database(&["DROP DATABASE other"]), Ok("other".into()));
+        assert_eq!(database(&["SELECT 1", "USE \"prod\"", insert]), Err(1));
+        assert_eq!(database(&["USE \"prod\""]), Ok("shop".into()));
+        let statements = vec![statement(insert, 0)];
+        assert_eq!(written_database(&statements, &SqlDialect::new(DatabaseKind::PostgreSql, false), "app".into()), Ok("app".into()));
+    }
+
+    #[test]
+    fn opens_a_file_tab_with_its_file_when_only_passwords_were_left_out() {
+        let file = "ALTER USER app IDENTIFIED BY 'dummy-secret';\nSELECT 1;";
+        let saved = "ALTER USER app IDENTIFIED BY '***';\nSELECT 1;";
+        assert_eq!(opened_text(saved, Some(file), DatabaseKind::MySql), file);
+        assert_eq!(opened_text("SELECT 2;", Some(file), DatabaseKind::MySql), "SELECT 2;");
+        assert_eq!(opened_text(saved, None, DatabaseKind::MySql), saved);
+        assert_eq!(opened_text(file, Some(file), DatabaseKind::MySql), file);
+    }
+
+    #[test]
+    fn finds_statements_that_would_set_the_hidden_password() {
+        let statements: Vec<SqlStatement> = ["SELECT '***'", "ALTER USER app IDENTIFIED BY '***'"].iter().map(|sql| statement(sql, 0)).collect();
+        assert_eq!(hidden_password_statement(&statements, DatabaseKind::MySql), Some(1));
+        assert_eq!(hidden_password_statement(&statements[..1], DatabaseKind::MySql), None);
+    }
+
+    #[test]
+    fn confirms_writes_with_the_use_statements_around_them() {
+        let statements: Vec<SqlStatement> = ["SELECT 1", "USE live", "DELETE FROM t"].iter().map(|sql| statement(sql, 0)).collect();
+        assert_eq!(confirmed_statements(&statements, &SqlDialect::new(DatabaseKind::MySql, true)), vec!["USE live", "DELETE FROM t"]);
     }
 
     #[test]

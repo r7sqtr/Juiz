@@ -105,9 +105,9 @@ async fn dial(configuration: &ConnectionConfiguration) -> Result<Wire, DatabaseE
         )
     })?;
     let _ = tcp.set_nodelay(true);
+    let stays_local = tcp.peer_addr().is_ok_and(|peer| peer.ip().to_canonical().is_loopback());
     if configuration.tls_mode == TlsMode::Disabled {
-        let stays_local = tcp.peer_addr().is_ok_and(|peer| peer.ip().to_canonical().is_loopback());
-        return Ok(Wire::new(Box::new(tcp), !stays_local));
+        return Ok(Wire::new(Box::new(tcp), if stays_local { Protection::Trusted } else { Protection::Exposed }));
     }
     let mut request = BytesMut::new();
     frontend::ssl_request(&mut request);
@@ -119,7 +119,8 @@ async fn dial(configuration: &ConnectionConfiguration) -> Result<Wire, DatabaseE
     }
     let connector = tls::connector(configuration).await?;
     let stream = connector.connect(tls::server_name(configuration)?, tcp).await.map_err(|error| tls::tls_error(&error))?;
-    Ok(Wire::new(Box::new(stream), false))
+    let protection = if configuration.tls_mode == TlsMode::VerifyFull || stays_local { Protection::Trusted } else { Protection::Unverified };
+    Ok(Wire::new(Box::new(stream), protection))
 }
 
 /// How far a SCRAM sign-in has come. Once it has started, only its successful end may complete the sign-in: the
@@ -147,15 +148,20 @@ async fn authenticate(wire: &mut Wire, configuration: &ConnectionConfiguration) 
                 return Err(unproven_server());
             }
             Message::AuthenticationCleartextPassword => {
-                if wire.exposed {
-                    return Err(DatabaseError::new(
-                        ErrorKind::InsecureConnection,
-                        "The server asked for the password in plain text over an unencrypted connection, so it was not sent. Turn on TLS for this connection.",
-                    ));
+                match wire.protection {
+                    Protection::Exposed => {
+                        return Err(DatabaseError::new(
+                            ErrorKind::InsecureConnection,
+                            "The server asked for the password in plain text over an unencrypted connection, so it was not sent. Turn on TLS for this connection.",
+                        ));
+                    }
+                    Protection::Unverified => return Err(unverified_server()),
+                    Protection::Trusted => {}
                 }
                 frontend::password_message(password()?.as_bytes(), &mut wire.write).map_err(encode_error)?;
                 wire.flush().await?;
             }
+            Message::AuthenticationMd5Password(_) if wire.protection == Protection::Unverified => return Err(unverified_server()),
             Message::AuthenticationMd5Password(body) => {
                 let hash = md5_hash(configuration.username.as_bytes(), password()?.as_bytes(), body.salt());
                 frontend::password_message(hash.as_bytes(), &mut wire.write).map_err(encode_error)?;
@@ -229,13 +235,25 @@ struct Wire {
     read: BytesMut,
     write: BytesMut,
     broken: bool,
-    /// Whether the traffic leaves this computer unencrypted.
-    exposed: bool,
+    protection: Protection,
+}
+
+/// How far a connection keeps the password from others on the way to the server, which decides the sign-ins it
+/// takes part in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Protection {
+    /// The traffic leaves this computer unencrypted.
+    Exposed,
+    /// The traffic leaves this computer encrypted for a server whose certificate was not checked, which any server
+    /// on the way can stand in for.
+    Unverified,
+    /// The traffic stays on this computer, as through a tunnel, or goes to a server whose certificate was checked.
+    Trusted,
 }
 
 impl Wire {
-    fn new(stream: Box<dyn Transport>, exposed: bool) -> Self {
-        Self { stream, read: BytesMut::with_capacity(16 * 1024), write: BytesMut::with_capacity(1024), broken: false, exposed }
+    fn new(stream: Box<dyn Transport>, protection: Protection) -> Self {
+        Self { stream, read: BytesMut::with_capacity(16 * 1024), write: BytesMut::with_capacity(1024), broken: false, protection }
     }
 
     async fn flush(&mut self) -> Result<(), DatabaseError> {
@@ -621,6 +639,13 @@ fn unsupported_authentication() -> DatabaseError {
     DatabaseError::new(ErrorKind::ConnectionFailed, "The server asked for an authentication method Juiz does not support.")
 }
 
+fn unverified_server() -> DatabaseError {
+    DatabaseError::new(
+        ErrorKind::InsecureConnection,
+        "The server asked for the password in a form that it can read or test, but its certificate is not verified, so another server may be answering in its place. The password was not sent. Choose to verify the certificate, or connect through an SSH or AWS tunnel.",
+    )
+}
+
 fn unproven_server() -> DatabaseError {
     DatabaseError::new(
         ErrorKind::InsecureConnection,
@@ -662,15 +687,15 @@ mod tests {
         configuration
     }
 
-    fn client(exposed: bool) -> (Wire, DuplexStream) {
+    fn client(protection: Protection) -> (Wire, DuplexStream) {
         let (client, server) = tokio::io::duplex(4096);
-        (Wire::new(Box::new(client), exposed), server)
+        (Wire::new(Box::new(client), protection), server)
     }
 
     /// Signs in to a server that sends `messages` whatever the client answers. Returns the outcome and what the
     /// client sent.
-    async fn sign_in(exposed: bool, messages: &[Vec<u8>]) -> (Result<(), DatabaseError>, Vec<u8>) {
-        let (mut wire, mut server) = client(exposed);
+    async fn sign_in(protection: Protection, messages: &[Vec<u8>]) -> (Result<(), DatabaseError>, Vec<u8>) {
+        let (mut wire, mut server) = client(protection);
         server.write_all(&messages.concat()).await.unwrap();
         let outcome = authenticate(&mut wire, &configuration()).await;
         drop(wire);
@@ -681,7 +706,7 @@ mod tests {
 
     #[tokio::test]
     async fn accepts_servers_that_need_no_password() {
-        let (outcome, sent) = sign_in(true, &[authentication_request(OK, b"")]).await;
+        let (outcome, sent) = sign_in(Protection::Exposed, &[authentication_request(OK, b"")]).await;
 
         assert_eq!(outcome, Ok(()));
         assert!(sent.is_empty());
@@ -695,7 +720,7 @@ mod tests {
             authentication_request(MD5, &[1, 2, 3, 4]),
             sasl_request(),
         ] {
-            let (outcome, sent) = sign_in(false, &[sasl_request(), shortcut.clone()]).await;
+            let (outcome, sent) = sign_in(Protection::Trusted, &[sasl_request(), shortcut.clone()]).await;
 
             assert_eq!(outcome.unwrap_err(), unproven_server(), "{shortcut:?}");
             assert!(!sent.windows(6).any(|window| window == b"secret"));
@@ -704,7 +729,7 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_a_scram_sign_in_that_ends_before_the_server_signature() {
-        let (mut wire, mut server) = client(false);
+        let (mut wire, mut server) = client(Protection::Trusted);
         let impostor = tokio::spawn(async move {
             server.write_all(&sasl_request()).await.unwrap();
             let mut buffer = vec![0; 1024];
@@ -726,13 +751,30 @@ mod tests {
     async fn sends_a_cleartext_password_only_over_protected_connections() {
         let messages = [authentication_request(CLEARTEXT, b""), authentication_request(OK, b"")];
 
-        let (outcome, sent) = sign_in(true, &messages).await;
-        assert_eq!(outcome.unwrap_err().kind, ErrorKind::InsecureConnection);
-        assert!(sent.is_empty());
+        for protection in [Protection::Exposed, Protection::Unverified] {
+            let (outcome, sent) = sign_in(protection, &messages).await;
+            assert_eq!(outcome.unwrap_err().kind, ErrorKind::InsecureConnection, "{protection:?}");
+            assert!(sent.is_empty(), "{protection:?}");
+        }
 
-        let (outcome, sent) = sign_in(false, &messages).await;
+        let (outcome, sent) = sign_in(Protection::Trusted, &messages).await;
         assert_eq!(outcome, Ok(()));
         assert!(sent.windows(6).any(|window| window == b"secret"));
+    }
+
+    #[tokio::test]
+    async fn answers_md5_requests_only_from_servers_that_cannot_be_impostors_on_the_way() {
+        let messages = [authentication_request(MD5, &[1, 2, 3, 4]), authentication_request(OK, b"")];
+
+        let (outcome, sent) = sign_in(Protection::Unverified, &messages).await;
+        assert_eq!(outcome, Err(unverified_server()));
+        assert!(sent.is_empty());
+
+        for protection in [Protection::Exposed, Protection::Trusted] {
+            let (outcome, sent) = sign_in(protection, &messages).await;
+            assert_eq!(outcome, Ok(()), "{protection:?}");
+            assert!(sent.starts_with(b"p"), "{protection:?}");
+        }
     }
 
     #[tokio::test]
